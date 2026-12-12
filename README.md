@@ -255,7 +255,7 @@ npm test
 - [ ] `stop()` 后无定时器/端口残留（自测覆盖，真机日志待看）
 - [x] 文字全中文，README 可照着装
 
-自测：`node selftest.ts`，22/22 通过。真机 Coopanion 安装、20 MB `curl` 验收和 GitHub 推送还没做，原因见下。
+自测：`node selftest.ts`，23/23 通过。真机 Coopanion 安装、20 MB `curl` 验收和 GitHub 推送还没做，原因见下。
 
 ---
 

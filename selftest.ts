@@ -72,6 +72,15 @@ async function waitFor(check: () => boolean, timeoutMs = 5_000, label = '条件'
   throw new Error(`等待超时：${label}`);
 }
 
+async function waitForAsync(check: () => Promise<boolean>, timeoutMs = 5_000, label = '条件'): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
 async function createHarness(
   t: { after: (fn: () => Promise<void>) => void },
   extra: DownloadWatchOptions = {},
@@ -158,8 +167,14 @@ test('去重：同一个文件多轮扫描只推一次', async (t) => {
   assert.equal(completedFor(events, 'once.bin').length, 1, '不应重复上报');
 
   // delivered.json 里应有 路径|大小|mtime。
-  const saved = JSON.parse(await readFile(join(dataDir, 'delivered.json'), 'utf8')) as { items: Array<{ key: string }> };
-  assert.ok(saved.items.some((item) => item.key.includes('once.bin')), 'delivered.json 应记录该文件');
+  await waitForAsync(async () => {
+    try {
+      const saved = JSON.parse(await readFile(join(dataDir, 'delivered.json'), 'utf8')) as { items: Array<{ key: string }> };
+      return saved.items.some((item) => item.key.includes('once.bin'));
+    } catch {
+      return false;
+    }
+  }, 5_000, 'delivered.json 记录');
 });
 
 test('去重：delivered.json 最多保留 maxDelivered 条，超出丢最旧', async (t) => {
@@ -168,6 +183,14 @@ test('去重：delivered.json 最多保留 maxDelivered 条，超出丢最旧', 
     await writeFile(join(watchDir, name), Buffer.alloc(16, 2));
     await waitFor(() => completedFor(events, name).length === 1, 5_000, name);
   }
+  await waitForAsync(async () => {
+    try {
+      const saved = JSON.parse(await readFile(join(dataDir, 'delivered.json'), 'utf8')) as { items: Array<{ key: string }> };
+      return saved.items.length === 2 && saved.items.some((item) => item.key.includes('cap-3.bin'));
+    } catch {
+      return false;
+    }
+  }, 5_000, 'delivered.json 落盘');
   const saved = JSON.parse(await readFile(join(dataDir, 'delivered.json'), 'utf8')) as { items: Array<{ key: string }> };
   assert.equal(saved.items.length, 2);
   assert.ok(saved.items.some((item) => item.key.includes('cap-3.bin')));
@@ -410,6 +433,22 @@ test('stop：清掉定时器/监听，stop 后写文件不再推事件', async (
   assert.equal(events.length, before, 'stop 后不应再有事件');
 });
 
+test('stop：watch_process 不再登记新 PID，也不留孤儿记录', async (t) => {
+  const { world, events } = await createHarness(t);
+  await world.stop();
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(0), 5_000)'], { stdio: 'ignore', windowsHide: true });
+  try {
+    const tool = world.tools().find((item) => item.name === 'watch_process')!;
+    const text = String(await tool.handler({ pid: child.pid, label: 'after-stop' }, {} as never));
+    assert.match(text, /正在停止/);
+    assert.equal(events.filter((event) => event.type === 'process.exited').length, 0);
+    const status = world.tools().find((item) => item.name === 'watch_process_status')!;
+    assert.match(String(await status.handler({}, {} as never)), /没有在监视的进程/);
+  } finally {
+    child.kill();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 10. 重启后不重报
 // ---------------------------------------------------------------------------
@@ -486,6 +525,9 @@ test('自描述：describe.json、describe 导出与 tools() 一致', async (t) 
   const toolNames = world.tools().map((tool) => tool.name).sort();
   assert.deepEqual(disk.tools.map((tool) => tool.name).sort(), toolNames);
   assert.deepEqual(describe.tools.map((tool) => tool.name).sort(), toolNames);
+  const liveTools = world.tools().map(({ name, description, parameters }) => ({ name, description, parameters }));
+  const declaredTools = describe.tools.map(({ name, description, parameters }) => ({ name, description, parameters }));
+  assert.deepEqual(liveTools, declaredTools, 'tools() 的描述和参数必须与 describe 一致');
   assert.deepEqual(disk.events.map((event) => event.type).sort(), describe.events.map((event) => event.type).sort());
   assert.ok(disk.events.every((event) => event.trigger === 'flush'), '所有事件都必须是 flush');
   assert.deepEqual(disk, JSON.parse(JSON.stringify(describe)), 'describe.json 应与代码内 describe 完全一致');

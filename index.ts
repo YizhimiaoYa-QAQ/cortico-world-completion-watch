@@ -530,6 +530,16 @@ export class DownloadWatchWorld implements World {
     this.host = host;
     this.stopping = false;
     this.started = true;
+    // 防御：上一轮 stop 若在极端并发下留下进程记录，先清掉，避免重启后补发陈旧 event。
+    for (const record of this.processes.values()) {
+      record.done = true;
+      try { record.helper?.kill(); } catch { /* 已退出 */ }
+    }
+    this.processes.clear();
+    for (const helper of this.helpers) {
+      try { helper.kill(); } catch { /* 已退出 */ }
+    }
+    this.helpers.clear();
     try {
       await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
       await this.loadSettings();
@@ -624,6 +634,16 @@ export class DownloadWatchWorld implements World {
     this.delivering.clear();
     this.deliveringPaths.clear();
     this.delivered = [];
+    // 最后再扫一遍：stop 的 await 期间可能刚好有工具调用把记录塞进 processes。
+    for (const record of this.processes.values()) {
+      record.done = true;
+      try { record.helper?.kill(); } catch { /* 已退出 */ }
+    }
+    this.processes.clear();
+    for (const helper of this.helpers) {
+      try { helper.kill(); } catch { /* 已退出 */ }
+    }
+    this.helpers.clear();
     this.host = null;
     this.stopping = false;
   }
@@ -725,6 +745,7 @@ export class DownloadWatchWorld implements World {
   }
 
   private async toolWatchProcess(args: Record<string, unknown>): Promise<string> {
+    if (!this.started || this.stopping) return '下载守望正在停止/未启动，未登记这个进程。';
     const pid = typeof args.pid === 'number' ? Math.trunc(args.pid) : Number(args.pid);
     if (!Number.isInteger(pid) || pid <= 0) return 'pid 必须是正整数。';
     const label = typeof args.label === 'string' && args.label.trim()
@@ -1004,27 +1025,31 @@ export class DownloadWatchWorld implements World {
       if (key) reserved.push({ completion, key });
     }
     if (!reserved.length) return;
-    reserved.sort((a, b) => b.completion.finishedAt - a.completion.finishedAt);
-    const accepted = reserved.map((item) => item.completion);
-    const text = this.completedText(accepted);
-    const delivered = await this.pushEvent('download.completed', text, {
-      files: accepted.map((completion) => ({
-        path: completion.path,
-        size: completion.size,
-        mtime: Math.round(completion.mtimeMs),
-        elapsedMs: completion.finishedAt - completion.startedAt,
-        ...(completion.source ? { source: completion.source } : {}),
-      })),
-      count: accepted.length,
-    }, 'download');
-    if (!delivered) {
+    try {
+      reserved.sort((a, b) => b.completion.finishedAt - a.completion.finishedAt);
+      const accepted = reserved.map((item) => item.completion);
+      const text = this.completedText(accepted);
+      const delivered = await this.pushEvent('download.completed', text, {
+        files: accepted.map((completion) => ({
+          path: completion.path,
+          size: completion.size,
+          mtime: Math.round(completion.mtimeMs),
+          elapsedMs: completion.finishedAt - completion.startedAt,
+          ...(completion.source ? { source: completion.source } : {}),
+        })),
+        count: accepted.length,
+      }, 'download');
+      if (!delivered) return;
+      for (const item of reserved) {
+        this.commitReservation(item.completion, item.key);
+      }
+      this.saveDeliveredSoon();
+    } catch (error) {
+      this.warn('完成事件处理失败', error);
+    } finally {
+      // 成功、失败、异常都释放占位；commit 里已释放也没关系。
       for (const item of reserved) this.releaseReservation(item.completion, item.key);
-      return;
     }
-    for (const item of reserved) {
-      this.commitReservation(item.completion, item.key);
-    }
-    this.saveDeliveredSoon();
   }
 
   private completedText(files: readonly Completion[]): string {
@@ -1159,6 +1184,7 @@ export class DownloadWatchWorld implements World {
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let reservation: { completion: Completion; key: string } | null = null;
     const reply = (status: number, body: Record<string, unknown>) => {
       if (res.headersSent) return;
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -1241,6 +1267,7 @@ export class DownloadWatchWorld implements World {
         reply(202, { accepted: true, duplicate: true });
         return;
       }
+      reservation = { completion, key };
       const text = this.completedText([completion]);
       const delivered = await this.pushEvent('download.completed', text, {
         files: [{
@@ -1253,13 +1280,16 @@ export class DownloadWatchWorld implements World {
       }, 'download');
       if (!delivered) {
         this.releaseReservation(completion, key);
+        reservation = null;
         reply(503, { error: '事件投递失败，请稍后重试' });
         return;
       }
       this.commitReservation(completion, key);
+      reservation = null;
       this.saveDeliveredSoon();
       reply(202, { accepted: true, delivered: true });
     } catch (error) {
+      if (reservation) this.releaseReservation(reservation.completion, reservation.key);
       this.warn('HTTP 上报处理失败', error);
       reply(500, { error: '内部错误' });
     }

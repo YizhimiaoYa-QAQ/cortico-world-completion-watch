@@ -16,8 +16,8 @@
 - HTTP 上报：`127.0.0.1` 随机端口 + 随机 token，`POST /v1/report`，Bearer 常量时间校验，body 上限 64 KB，`stop()` 关闭并清理。
 - 配置持久化：`data/settings.json`，改完立即生效。
 - 可靠性：
-  - `start` / `stop` 串行化；启动中调用 stop 不会残留端口、定时器或 endpoint。
-  - `download.completed` 用同步占位去重，扫描与 HTTP 并发时同一文件只推一条。
+  - `start` / `stop` 串行化；启动中调用 stop 不会残留端口、定时器或 endpoint；stop 后 `watch_process` 不再登记新 PID。
+  - `download.completed` 用同步占位去重，扫描与 HTTP 并发时同一文件只推一条；异常路径也会释放占位。
   - `download.stalled` / `process.exited` 推送失败保留并重试，不静默丢事件。
   - 退出码助手失败（权限/句柄）时不再误报进程已退出，继续按存活轮询。
   - 进程事件补 `ProcessName`；拿不到名字时正文不重复拼 PID。
