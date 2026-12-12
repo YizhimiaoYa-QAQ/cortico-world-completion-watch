@@ -1,0 +1,67 @@
+{
+  "name": "cortico-world-download-watch",
+  "version": "0.1.0",
+  "type": "module",
+  "private": false,
+  "description": "Coopanion World：文件落盘、临时文件改名或进程退出时，立即用 flush 事件把模型叫醒。",
+  "license": "MIT",
+  "author": "YizhimiaoYa",
+  "main": "./index.ts",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "icon": "icon.svg",
+    "describe": "describe.json",
+    "displayName": "Download Watch",
+    "tags": [
+      "apps"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "下载完成守望",
+        "description": "监视下载目录：文件落盘稳定或临时文件改名后立即推送 download.completed；临时文件卡住推送 download.stalled；登记 PID 后进程退出立即推送 process.exited。全部使用 flush，直接叫醒模型。"
+      },
+      "en": {
+        "displayName": "Download Watch",
+        "description": "Watches download folders and PIDs. Pushes flush events when a file is stable on disk, a temporary file is renamed, a download stalls, or a watched process exits."
+      }
+    }
+  },
+  "files": [
+    "index.ts",
+    "describe.json",
+    "icon.svg",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node selftest.ts",
+    "test:node": "node --test selftest.ts",
+    "selftest": "node selftest.ts"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "coopanion",
+    "download",
+    "watch",
+    "file-watcher",
+    "process",
+    "notifications"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YizhimiaoYa/cortico-world-completion-watch.git"
+  },
+  "homepage": "https://github.com/YizhimiaoYa/cortico-world-completion-watch#readme",
+  "bugs": {
+    "url": "https://github.com/YizhimiaoYa/cortico-world-completion-watch/issues"
+  }
+}

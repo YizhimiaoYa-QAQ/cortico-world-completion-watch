@@ -1,0 +1,385 @@
+/**
+ * 自测：不依赖 Coopanion 宿主，用假 WorldHost 直接跑真实扫描/去重/HTTP/进程监视。
+ *
+ *   node --test selftest.ts
+ *   node selftest.ts          # 同样的用例，直接跑一遍
+ */
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile, appendFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+import type { WorldHost } from 'cortico/core/types.ts';
+import { DownloadWatchWorld, describe, isoNow, type DownloadWatchOptions } from './index.ts';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+
+interface CapturedEvent {
+  type: string;
+  text: string;
+  meta?: Record<string, unknown>;
+  trigger?: string;
+  ts?: string;
+  source?: string;
+  senderKey?: string;
+}
+
+interface Harness {
+  world: DownloadWatchWorld;
+  root: string;
+  dataDir: string;
+  watchDir: string;
+  events: CapturedEvent[];
+  warnings: string[];
+}
+
+function fakeHost(events: CapturedEvent[], warnings: string[]): WorldHost {
+  return {
+    log: {
+      warn: (message: string) => { warnings.push(message); },
+      info: () => undefined,
+      debug: () => undefined,
+      error: () => undefined,
+    },
+    pushEvent: async (event: Record<string, unknown>, opts?: { trigger?: string }) => {
+      events.push({ ...event, trigger: opts?.trigger } as CapturedEvent);
+      return { ...event, cursor: events.length, origin: 'external' };
+    },
+  } as unknown as WorldHost;
+}
+
+async function waitFor(check: () => boolean, timeoutMs = 5_000, label = '条件'): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  }
+  throw new Error(`等待超时：${label}`);
+}
+
+async function createHarness(t: { after: (fn: () => Promise<void>) => void }, extra: DownloadWatchOptions = {}): Promise<Harness> {
+  const root = await mkdtemp(join(tmpdir(), 'download-watch-selftest-'));
+  const dataDir = join(root, 'data');
+  const watchDir = join(root, 'watch');
+  await mkdir(watchDir, { recursive: true });
+  const events: CapturedEvent[] = [];
+  const warnings: string[] = [];
+  const world = new DownloadWatchWorld('Asia/Shanghai', dataDir, {
+    defaultDirs: [watchDir],
+    scanIntervalMs: 50,
+    stableMs: 250,
+    stallMs: 800,
+    batchWindowMs: 20,
+    processPollMs: 50,
+    http: false,
+    ...extra,
+  });
+  await world.start(fakeHost(events, warnings));
+  t.after(async () => {
+    await world.stop();
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  });
+  return { world, root, dataDir, watchDir, events, warnings };
+}
+
+function completedFor(events: CapturedEvent[], name: string): CapturedEvent[] {
+  return events.filter((event) => event.type === 'download.completed' && event.text.includes(name));
+}
+
+// ---------------------------------------------------------------------------
+// 1. 稳定判定
+// ---------------------------------------------------------------------------
+
+test('稳定判定：写完停 2 秒（测试里 250ms）后判完成，并只用 flush', async (t) => {
+  const { watchDir, events } = await createHarness(t);
+  const file = join(watchDir, 'stable.bin');
+  await writeFile(file, Buffer.alloc(4096, 7));
+
+  await waitFor(() => completedFor(events, 'stable.bin').length === 1, 5_000, 'download.completed');
+  const event = completedFor(events, 'stable.bin')[0];
+  assert.equal(event.trigger, 'flush', '完成事件必须是 flush');
+  assert.equal(event.source, 'download-watch');
+  assert.match(event.text, /下载完成/);
+  assert.match(event.text, /stable\.bin/);
+  assert.match(event.text, /4\.0 KB|4096 B/);
+  assert.match(event.text, /耗时/);
+  assert.ok(event.meta?.files, 'meta.files 应存在');
+});
+
+// ---------------------------------------------------------------------------
+// 2. 临时文件改名
+// ---------------------------------------------------------------------------
+
+test('临时文件改名：.part 消失、正式文件出现后判完成', async (t) => {
+  const { watchDir, events } = await createHarness(t);
+  const temp = join(watchDir, 'movie.zip.part');
+  const final = join(watchDir, 'movie.zip');
+  await writeFile(temp, Buffer.alloc(2048, 3));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 150));
+  await rename(temp, final);
+
+  await waitFor(() => completedFor(events, 'movie.zip').length === 1, 5_000, '改名完成事件');
+  const event = completedFor(events, 'movie.zip')[0];
+  assert.equal(event.trigger, 'flush');
+  assert.match(event.text, /movie\.zip/);
+});
+
+// ---------------------------------------------------------------------------
+// 3. 去重
+// ---------------------------------------------------------------------------
+
+test('去重：同一个文件多轮扫描只推一次', async (t) => {
+  const { watchDir, dataDir, events } = await createHarness(t);
+  const file = join(watchDir, 'once.bin');
+  await writeFile(file, 'hello');
+
+  await waitFor(() => completedFor(events, 'once.bin').length === 1, 5_000, '首次完成');
+  await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+  assert.equal(completedFor(events, 'once.bin').length, 1, '不应重复上报');
+
+  // delivered.json 里应有 路径|大小|mtime。
+  const saved = JSON.parse(await readFile(join(dataDir, 'delivered.json'), 'utf8')) as { items: Array<{ key: string }> };
+  assert.ok(saved.items.some((item) => item.key.includes('once.bin')), 'delivered.json 应记录该文件');
+});
+
+// ---------------------------------------------------------------------------
+// 4. 阈值边界：持续增长不报
+// ---------------------------------------------------------------------------
+
+test('阈值边界：文件持续增长期间不判完成，停止增长后才报', async (t) => {
+  const { watchDir, events } = await createHarness(t);
+  const file = join(watchDir, 'growing.bin');
+  await writeFile(file, Buffer.alloc(1024, 1));
+
+  for (let index = 0; index < 14; index += 1) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+    await appendFile(file, Buffer.alloc(1024, index));
+  }
+  assert.equal(completedFor(events, 'growing.bin').length, 0, '增长期间不应上报完成');
+
+  await waitFor(() => completedFor(events, 'growing.bin').length === 1, 5_000, '停止增长后的完成事件');
+});
+
+// ---------------------------------------------------------------------------
+// 5. 卡住判定
+// ---------------------------------------------------------------------------
+
+test('疑似卡住：临时文件 5 分钟（测试里 800ms）无变化推 download.stalled', async (t) => {
+  const { watchDir, events } = await createHarness(t);
+  const file = join(watchDir, 'slow.iso.part');
+  await writeFile(file, Buffer.alloc(700, 9));
+
+  await waitFor(() => events.some((event) => event.type === 'download.stalled' && event.text.includes('slow.iso.part')), 5_000, 'download.stalled');
+  const event = events.find((item) => item.type === 'download.stalled')!;
+  assert.equal(event.trigger, 'flush');
+  assert.match(event.text, /卡住/);
+  assert.match(event.text, /slow\.iso\.part/);
+});
+
+// ---------------------------------------------------------------------------
+// 6. 配置工具立即生效
+// ---------------------------------------------------------------------------
+
+test('目录工具：add / list / remove 立即生效并持久化', async (t) => {
+  const harness = await createHarness(t);
+  const { watchDir, events, world, dataDir } = harness;
+  const second = join(harness.root, 'second');
+  await mkdir(second, { recursive: true });
+  const dirs = world.tools().find((tool) => tool.name === 'download_watch_dirs')!;
+
+  const added = await dirs.handler({ action: 'add', path: second }, {} as never);
+  assert.match(String(added), /已添加监视目录/);
+  const listed = await dirs.handler({ action: 'list' }, {} as never);
+  assert.match(String(listed), /second/);
+
+  // 新目录里落盘的文件也应被判定。
+  await writeFile(join(second, 'newdir.bin'), Buffer.alloc(128, 5));
+  await waitFor(() => completedFor(events, 'newdir.bin').length === 1, 5_000, '新目录完成事件');
+
+  const removed = await dirs.handler({ action: 'remove', path: second }, {} as never);
+  assert.match(String(removed), /已移除监视目录/);
+  const settings = JSON.parse(await readFile(join(dataDir, 'settings.json'), 'utf8')) as { dirs: string[] };
+  assert.equal(settings.dirs.some((dir) => dir.endsWith('second')), false);
+  assert.equal(settings.dirs.some((dir) => dir === watchDir), true);
+});
+
+// ---------------------------------------------------------------------------
+// 7. HTTP 主动上报
+// ---------------------------------------------------------------------------
+
+test('HTTP 上报：Bearer 校验、立即完成事件、stop 后端口与 endpoint 清理', async (t) => {
+  const { dataDir, watchDir, events, world } = await createHarness(t, { http: true });
+  const endpointPath = join(dataDir, 'endpoint.json');
+  const endpoint = JSON.parse(await readFile(endpointPath, 'utf8')) as { url: string; token: string };
+  assert.match(endpoint.url, /^http:\/\/127\.0\.0\.1:\d+\/v1\/report$/);
+  assert.equal(endpoint.token.length, 64);
+
+  const file = join(watchDir, 'reported.bin');
+  await writeFile(file, Buffer.alloc(3 * 1024 * 1024, 4));
+
+  const unauthorized = await fetch(endpoint.url, {
+    method: 'POST',
+    headers: { authorization: 'Bearer wrong', 'content-type': 'application/json' },
+    body: JSON.stringify({ path: file }),
+  });
+  assert.equal(unauthorized.status, 401);
+
+  const startedAt = Date.now() - 3_000;
+  const response = await fetch(endpoint.url, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${endpoint.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ path: file, size: 3 * 1024 * 1024, startedAt, source: 'selftest' }),
+  });
+  assert.equal(response.status, 202);
+  const body = await response.json() as { delivered?: boolean };
+  assert.equal(body.delivered, true);
+
+  await waitFor(() => completedFor(events, 'reported.bin').length === 1, 2_000, 'HTTP 完成事件');
+  const event = completedFor(events, 'reported.bin')[0];
+  assert.equal(event.trigger, 'flush');
+  assert.match(event.text, /来源 selftest/);
+  assert.match(event.text, /3\.0 MB/);
+
+  await world.stop();
+  const { existsSync } = await import('node:fs');
+  assert.equal(existsSync(endpointPath), false, 'stop 后应删除 endpoint.json');
+  await assert.rejects(fetch(endpoint.url, { method: 'POST' }), 'stop 后端口应关闭');
+});
+
+// ---------------------------------------------------------------------------
+// 8. 进程监视
+// ---------------------------------------------------------------------------
+
+test('进程监视：登记前已退出的 PID 立即推 process.exited（alreadyExited）', async (t) => {
+  const { world, events } = await createHarness(t);
+  // 取一个肯定不存在的超大 PID。
+  const deadPid = 999_999;
+  const tool = world.tools().find((item) => item.name === 'watch_process')!;
+  const text = await tool.handler({ pid: deadPid, label: '已退出测试' }, {} as never);
+  assert.match(String(text), /登记前就已经退出/);
+  await waitFor(() => events.some((event) => event.type === 'process.exited'), 2_000, '立即退出事件');
+  const event = events.find((item) => item.type === 'process.exited')!;
+  assert.equal(event.meta?.alreadyExited, true);
+  assert.equal(event.trigger, 'flush');
+  assert.match(event.text, /alreadyExited/);
+});
+
+test('进程监视：Start-Process 起的进程退出后收到 process.exited', async (t) => {
+  const { world, events } = await createHarness(t);
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => process.exit(7), 700)'], { stdio: 'ignore', windowsHide: true });
+  assert.ok(child.pid);
+  const tool = world.tools().find((item) => item.name === 'watch_process')!;
+  const text = await tool.handler({ pid: child.pid, label: 'sleep 7' }, {} as never);
+  assert.match(String(text), /已登记监视/);
+
+  await waitFor(() => events.some((event) => event.type === 'process.exited'), 8_000, 'process.exited');
+  const event = events.find((item) => item.type === 'process.exited')!;
+  assert.equal(event.trigger, 'flush');
+  assert.match(event.text, /退出码/);
+  // 助手能拿到退出码时应为 7；受限环境拿不到时允许“未知”，但事件本身必须到达。
+  if (event.meta?.exitCode !== null && event.meta?.exitCode !== undefined) {
+    assert.equal(event.meta.exitCode, 7);
+  }
+});
+
+test('进程监视：matchName 能改盯 cmd.exe 下的 node 子进程', { skip: process.platform !== 'win32' }, async (t) => {
+  const { world, events, root } = await createHarness(t);
+  const script = join(root, 'run.cmd');
+  await writeFile(script, [
+    '@echo off',
+    `"${process.execPath}" -e "setTimeout(function(){process.exit(9)},1800)"`,
+    '',
+  ].join('\r\n'));
+  const shell = spawn('cmd.exe', ['/c', script], { stdio: 'ignore', windowsHide: true });
+  assert.ok(shell.pid);
+  const tool = world.tools().find((item) => item.name === 'watch_process')!;
+  await tool.handler({ pid: shell.pid, label: 'cmd build', matchName: 'node.exe' }, {} as never);
+
+  await waitFor(() => events.some((event) => event.type === 'process.exited'), 8_000, 'matchName process.exited');
+  const event = events.find((item) => item.type === 'process.exited')!;
+  assert.equal(event.meta?.targetPid === shell.pid, false, '应改盯到 node 子进程而不是 cmd 壳');
+  assert.match(event.text, /node\.exe/);
+  if (event.meta?.exitCode !== null && event.meta?.exitCode !== undefined) {
+    assert.equal(event.meta.exitCode, 9);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. stop 后不再产生事件
+// ---------------------------------------------------------------------------
+
+test('stop：清掉定时器/监听，stop 后写文件不再推事件', async (t) => {
+  const { world, watchDir, events } = await createHarness(t);
+  await world.stop();
+  const before = events.length;
+  await writeFile(join(watchDir, 'after-stop.bin'), Buffer.alloc(64, 2));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 400));
+  assert.equal(events.length, before, 'stop 后不应再有事件');
+});
+
+// ---------------------------------------------------------------------------
+// 10. 重启后不重报
+// ---------------------------------------------------------------------------
+
+test('重启：同一个文件第二次启动不重复上报', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'download-watch-restart-'));
+  const dataDir = join(root, 'data');
+  const watchDir = join(root, 'watch');
+  await mkdir(watchDir, { recursive: true });
+  const options: DownloadWatchOptions = {
+    defaultDirs: [watchDir], scanIntervalMs: 50, stableMs: 250,
+    batchWindowMs: 20, processPollMs: 50, http: false,
+  };
+
+  try {
+    const firstEvents: CapturedEvent[] = [];
+    const first = new DownloadWatchWorld('Asia/Shanghai', dataDir, options);
+    await first.start(fakeHost(firstEvents, []));
+    const file = join(watchDir, 'persisted.bin');
+    await writeFile(file, Buffer.alloc(512, 6));
+    await waitFor(() => completedFor(firstEvents, 'persisted.bin').length === 1, 5_000, '第一次完成');
+    await first.stop();
+
+    const secondEvents: CapturedEvent[] = [];
+    const second = new DownloadWatchWorld('Asia/Shanghai', dataDir, options);
+    await second.start(fakeHost(secondEvents, []));
+    await new Promise((resolveWait) => setTimeout(resolveWait, 600));
+    await second.stop();
+
+    assert.equal(completedFor(secondEvents, 'persisted.bin').length, 0, '重启后不应重复上报');
+    const saved = JSON.parse(await readFile(join(dataDir, 'delivered.json'), 'utf8')) as { items: Array<{ key: string }> };
+    assert.ok(saved.items.some((item) => item.key.includes('persisted.bin')));
+  } finally {
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. 自描述与工具表一致
+// ---------------------------------------------------------------------------
+
+test('自描述：describe.json、describe 导出与 tools() 一致', async (t) => {
+  const { world } = await createHarness(t);
+  const disk = JSON.parse(await readFile(join(HERE, 'describe.json'), 'utf8')) as {
+    tools: Array<{ name: string }>;
+    events: Array<{ type: string; trigger?: string }>;
+  };
+  const toolNames = world.tools().map((tool) => tool.name).sort();
+  assert.deepEqual(disk.tools.map((tool) => tool.name).sort(), toolNames);
+  assert.deepEqual(describe.tools.map((tool) => tool.name).sort(), toolNames);
+  assert.deepEqual(disk.events.map((event) => event.type).sort(), describe.events.map((event) => event.type).sort());
+  assert.ok(disk.events.every((event) => event.trigger === 'flush'), '所有事件都必须是 flush');
+  assert.deepEqual(disk, JSON.parse(JSON.stringify(describe)), 'describe.json 应与代码内 describe 完全一致');
+});
+
+// ---------------------------------------------------------------------------
+// 12. ISO 时间偏移
+// ---------------------------------------------------------------------------
+
+test('时间戳：ISO 偏移按配置时区，东区为正', () => {
+  assert.match(isoNow('Asia/Shanghai'), /\+08:00$/);
+  assert.match(isoNow('UTC'), /\+00:00$/);
+  assert.match(isoNow('America/Los_Angeles'), /-0[78]:00$/);
+});
