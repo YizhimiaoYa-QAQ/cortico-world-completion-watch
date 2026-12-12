@@ -3,9 +3,8 @@ data/
 *.log
 .dsh-task.txt
 
-# 依赖与构建产物
+# 依赖
 node_modules/
-dist/
 coverage/
 *.tsbuildinfo
 

@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile, appendFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type { WorldHost } from 'cortico/core/types.ts';
 import { DownloadWatchWorld, describe, isoNow, type DownloadWatchOptions } from './index.ts';
@@ -560,4 +560,206 @@ test('时间戳：ISO 偏移按配置时区，东区为正', () => {
   assert.match(isoNow('Asia/Shanghai'), /\+08:00$/);
   assert.match(isoNow('UTC'), /\+00:00$/);
   assert.match(isoNow('America/Los_Angeles'), /-0[78]:00$/);
+});
+
+// ---------------------------------------------------------------------------
+// 13. WebUI：声明、invoke、热更新与产物
+// ---------------------------------------------------------------------------
+
+test('WebUI 声明：settings 面板与 download-watch 配置组形状合法', async (t) => {
+  const { world } = await createHarness(t);
+  const decl = world.webUi('zh');
+  assert.ok(decl, '应实现 webUi()');
+  assert.equal(decl.label, '下载完成守望');
+  assert.equal(decl.panels?.length, 1);
+  const panel = decl.panels![0];
+  assert.equal(panel.id, 'settings');
+  assert.match(panel.id, /^[a-z0-9-]+$/, 'panel id 只允许 [a-z0-9-]');
+  assert.ok(panel.title);
+  assert.ok(panel.description);
+  assert.equal(typeof decl.invoke, 'function');
+
+  assert.equal(decl.config?.length, 1);
+  const group = decl.config![0];
+  assert.equal(group.id, 'download-watch');
+  assert.equal(group.owner, 'world:download-watch');
+  assert.equal(group.schema.type, 'object');
+  assert.ok(group.schema.title);
+  const expected = [
+    'worlds.download-watch.batchWindowMs',
+    'worlds.download-watch.maxTrackedFiles',
+    'worlds.download-watch.scanIntervalMs',
+    'worlds.download-watch.stableMs',
+    'worlds.download-watch.stalledAfterMs',
+  ].sort();
+  assert.deepEqual(Object.keys(group.schema.properties).sort(), expected);
+  for (const [path, prop] of Object.entries(group.schema.properties)) {
+    assert.match(path, /^worlds\.download-watch\./);
+    assert.equal(prop.type, 'integer');
+    assert.ok(prop.title, `${path} 需要 title`);
+    assert.ok(prop.description, `${path} 需要 description`);
+    assert.equal(typeof prop.minimum, 'number');
+    assert.equal(typeof prop.maximum, 'number');
+    assert.ok(prop.minimum! < prop.maximum!, `${path} 的 minimum 应小于 maximum`);
+    assert.equal(prop['x-hot'], true, `${path} 应声明热更新`);
+  }
+  for (const key of ['stableMs', 'scanIntervalMs', 'batchWindowMs', 'stalledAfterMs']) {
+    assert.equal(group.schema.properties[`worlds.download-watch.${key}`]['x-suffix'], 'ms', `${key} 应带 ms 单位`);
+  }
+  // 英文声明同样齐备，label 按语言。
+  const en = world.webUi('en');
+  assert.equal(en.label, 'Download Watch');
+  assert.equal(en.panels?.[0].id, 'settings');
+  assert.equal(en.config?.[0].id, 'download-watch');
+});
+
+test('WebUI invoke：status / config / addDir / removeDir / recentEvents', async (t) => {
+  const { world, root, watchDir, events } = await createHarness(t);
+  const decl = world.webUi('zh');
+  const invoke = decl.invoke!;
+
+  const status = await invoke('settings', 'status', []) as {
+    dirs: string[]; trackedFiles: number; recentEvents: unknown[]; watching: unknown[];
+    lastEventAt: string | null; started: boolean;
+  };
+  assert.deepEqual(status.dirs, [watchDir]);
+  assert.equal(typeof status.trackedFiles, 'number');
+  assert.ok(Array.isArray(status.recentEvents));
+  assert.ok(Array.isArray(status.watching));
+  assert.equal(status.started, true);
+
+  const settings = await invoke('settings', 'config', []) as Record<string, number>;
+  assert.equal(settings.stableMs, 250);
+  assert.equal(settings.scanIntervalMs, 50);
+  assert.equal(settings.batchWindowMs, 20);
+  assert.equal(settings.stalledAfterMs, 800);
+  assert.equal(settings.maxTrackedFiles, 500);
+
+  await assert.rejects(invoke('other', 'status', []), /未知面板/);
+  await assert.rejects(invoke('settings', 'nope', []), /不支持/);
+
+  const second = join(root, 'webui-second');
+  await mkdir(second, { recursive: true });
+  const added = await invoke('settings', 'addDir', [second]) as { ok: boolean; added: boolean; dirs: string[] };
+  assert.equal(added.ok, true);
+  assert.equal(added.added, true);
+  assert.ok(added.dirs.includes(second));
+  const again = await invoke('settings', 'addDir', [second]) as { added: boolean };
+  assert.equal(again.added, false, '重复添加同一目录不应重复入表');
+
+  await assert.rejects(invoke('settings', 'addDir', [join(root, 'missing-dir')]), /不存在|不可访问/);
+  const notDir = join(root, 'not-a-dir.txt');
+  await writeFile(notDir, 'x');
+  await assert.rejects(invoke('settings', 'addDir', [notDir]), /不是目录/);
+
+  const removed = await invoke('settings', 'removeDir', [second]) as { ok: boolean; dirs: string[] };
+  assert.equal(removed.ok, true);
+  assert.equal(removed.dirs.includes(second), false);
+  await assert.rejects(invoke('settings', 'removeDir', [second]), /不在监视列表/);
+
+  await writeFile(join(watchDir, 'webui-event.bin'), Buffer.alloc(64, 1));
+  await waitFor(
+    () => events.some((event) => event.type === 'download.completed' && event.text.includes('webui-event.bin')),
+    5_000,
+    'WebUI 事件落表',
+  );
+  const recent = await invoke('settings', 'recentEvents', [10]) as Array<{ kind: string; name: string; at: string; size?: number }>;
+  assert.ok(recent.some((event) => event.kind === 'completed' && event.name === 'webui-event.bin' && event.size === 64));
+  assert.match(recent[0].at, /\+08:00$/, '时间应按部署时区带偏移');
+  const latest = await invoke('settings', 'status', []) as { lastEventAt: string | null };
+  assert.match(String(latest.lastEventAt), /\+08:00$/);
+});
+
+test('WebUI 热更新：cfg.stableMs 改了之后判定时间真的变了', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'download-watch-hot-'));
+  const dataDir = join(root, 'data');
+  const watchDir = join(root, 'watch');
+  await mkdir(watchDir, { recursive: true });
+  const events: CapturedEvent[] = [];
+  const cfg = { enabled: true, stableMs: 1_500 };
+  const world = new DownloadWatchWorld('Asia/Shanghai', dataDir, {
+    cfg,
+    defaultDirs: [watchDir],
+    scanIntervalMs: 50,
+    batchWindowMs: 20,
+    processPollMs: 50,
+    pathRateLimitMs: 0,
+    http: false,
+  });
+  try {
+    await world.start(fakeHost(events, []));
+
+    const slowStart = Date.now();
+    await writeFile(join(watchDir, 'slow.bin'), Buffer.alloc(128, 2));
+    await waitFor(() => completedFor(events, 'slow.bin').length === 1, 8_000, 'stableMs=1500 的完成事件');
+    const slowElapsed = Date.now() - slowStart;
+    assert.ok(slowElapsed >= 1_200, `stableMs=1500 不应太快判定，实际 ${slowElapsed}ms`);
+
+    cfg.stableMs = 150;
+    const settings = await world.webUi('zh').invoke!('settings', 'config', []) as { stableMs: number };
+    assert.equal(settings.stableMs, 150, 'config 应现读活 cfg，而不是构造时的快照');
+
+    const fastStart = Date.now();
+    await writeFile(join(watchDir, 'fast.bin'), Buffer.alloc(128, 3));
+    await waitFor(() => completedFor(events, 'fast.bin').length === 1, 8_000, 'stableMs=150 的完成事件');
+    const fastElapsed = Date.now() - fastStart;
+    assert.ok(fastElapsed < 1_000, `stableMs 改成 150 后应更快，实际 ${fastElapsed}ms`);
+    assert.ok(fastElapsed < slowElapsed - 300, `热改后应明显变快：${fastElapsed}ms vs ${slowElapsed}ms`);
+  } finally {
+    await world.stop();
+    await rm(root, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('WebUI 配置声明与 defaults() 的键和默认值一致', async (t) => {
+  const { world } = await createHarness(t);
+  const group = world.webUi('zh').config![0];
+  const paths = Object.keys(group.schema.properties)
+    .map((path) => path.slice(path.lastIndexOf('.') + 1))
+    .sort();
+
+  const definition = (await import('./index.ts')).default;
+  const defaults = definition.defaults() as unknown as Record<string, number | boolean>;
+  const defaultKeys = Object.keys(defaults).filter((key) => key !== 'enabled').sort();
+  assert.deepEqual(paths, defaultKeys, 'schema 的键必须与 defaults() 一一对应（enabled 除外）');
+  assert.equal(defaults.stableMs, 2_000);
+  assert.equal(defaults.scanIntervalMs, 2_000);
+  assert.equal(defaults.batchWindowMs, 300);
+  assert.equal(defaults.stalledAfterMs, 5 * 60_000);
+  assert.equal(defaults.maxTrackedFiles, 500);
+
+  // 老配置段只有 enabled 时，构造时补默认值，读出来的仍是原来的取值。
+  const oldCfg = { enabled: true };
+  const oldWorld = new DownloadWatchWorld('UTC', join(tmpdir(), 'download-watch-old-config'), {
+    cfg: oldCfg,
+    defaultDirs: [],
+    http: false,
+  });
+  const old = await oldWorld.webUi('zh').invoke!('settings', 'config', []) as Record<string, number>;
+  assert.deepEqual(old, {
+    stableMs: 2_000,
+    scanIntervalMs: 2_000,
+    batchWindowMs: 300,
+    stalledAfterMs: 5 * 60_000,
+    maxTrackedFiles: 500,
+  });
+  assert.equal((oldCfg as Record<string, unknown>).stableMs, 2_000, '构造时应把默认值补进活配置段');
+  assert.equal((oldCfg as Record<string, unknown>).maxTrackedFiles, 500);
+});
+
+test('WebUI 产物：dist/webui.js 默认导出 { panels: { settings: { mount } } }', async () => {
+  const { existsSync } = await import('node:fs');
+  const jsPath = join(HERE, 'dist', 'webui.js');
+  const cssPath = join(HERE, 'dist', 'webui.css');
+  assert.equal(existsSync(jsPath), true, '缺少 dist/webui.js，请先运行 npm run build:webui');
+  assert.equal(existsSync(cssPath), true, '缺少 dist/webui.css，请先运行 npm run build:webui');
+  assert.match(await readFile(cssPath, 'utf8'), /\.dw-panel/, 'CSS 应包含面板样式');
+
+  const mod = await import(pathToFileURL(jsPath).href) as {
+    default?: { panels?: Record<string, { mount?: unknown }> };
+  };
+  const bundle = mod.default;
+  assert.ok(bundle?.panels, '默认导出应有 panels');
+  assert.equal(typeof bundle.panels.settings?.mount, 'function', 'settings 面板应提供 mount');
+  assert.equal(typeof (bundle.panels.settings as { mount: unknown }).mount, 'function');
 });

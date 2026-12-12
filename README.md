@@ -6,7 +6,7 @@
 
 一次解决两件事：
 
-- **文件落盘**：盯下载目录，文件大小/mtime 连续 2 秒不变，或临时文件改名成正式文件，立刻推 `download.completed`；临时文件 5 分钟没变化推 `download.stalled`。
+- **文件落盘**：盯下载目录，文件大小/mtime 连续 2 秒不变（可在 WebUI 面板里调），或临时文件改名成正式文件，立刻推 `download.completed`；临时文件 5 分钟没变化推 `download.stalled`。
 - **进程退出**：模型把 `Start-Process` 拿到的 PID 登记进来，进程一退出立刻推 `process.exited`，带退出码和运行时长。
 
 全部事件都是 `flush`，不排队、不等下一拍。
@@ -132,6 +132,36 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 
 ---
 
+## WebUI 设置面板
+
+World 页的「下载完成守望」有 `settings` 面板（`webUi()` 声明 + `dist/webui.js` / `dist/webui.css`）：
+
+- **守望状态**：监视目录数、跟踪文件数、最近一次事件时间、监视中的进程数。
+- **判定参数**：稳定判定时长、扫描间隔、合批窗口、卡住判定时长、去重表上限。保存走框架配置面（校验、热更新、持久化都由框架负责），改完下一拍生效，不用重启。
+- **监视目录**：列表 + 二次确认删除；「添加目录」调本机目录选择器。新增目录先建基线，不会把已有文件当新下载上报。
+- **最近事件**：最近 50 条完成 / 卡住 / 进程退出，5 秒自动刷新，卸载面板自动停。
+
+配置键都在 `worlds.download-watch.*`，老配置段缺少这些键时按默认值运行：
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `stableMs` | 2000 | 稳定判定时长（毫秒） |
+| `scanIntervalMs` | 2000 | 全量扫描周期（毫秒） |
+| `batchWindowMs` | 300 | 同批完成事件的合并窗口（毫秒） |
+| `stalledAfterMs` | 300000 | 临时文件多久无变化报卡住（毫秒） |
+| `maxTrackedFiles` | 500 | `delivered.json` 去重表上限（条） |
+
+浏览器端产物需要构建后才会出现在 World 页：
+
+```powershell
+npm install
+npm run build:webui
+```
+
+产物是 ESM bundle，默认导出 `{ panels: { settings: { mount } } }`，由 `package.json` 的 `cortico.webUiClient` / `cortico.webUiStyle` 登记。
+
+---
+
 ## HTTP 主动上报口子（比目录猜更准）
 
 World 启动时会在 `127.0.0.1` 上监听一个系统分配端口，把 `{url, token}` 写进：
@@ -239,6 +269,7 @@ npm test
 - 登记前已退出 PID 的 `alreadyExited` 通知
 - 进程退出事件、`matchName` 改盯子进程、推送失败补发、助手打不开句柄时不误报
 - stop 后不再推事件；start/stop 并发不残留资源；同一实例 stop→start 不重报
+- WebUI：声明形状、`status`/`addDir`/`removeDir`/`recentEvents`、cfg 热改 `stableMs`、配置键与 defaults 一致、`dist/webui.js` 可挂载
 
 > 在 DSH 的 Windows 沙箱里，`node --test` 会因为测试 runner 用管道 spawn 子进程而被拒绝（EPERM），直接用 `node selftest.ts` 即可。正常终端里两种都行。
 
@@ -251,18 +282,18 @@ npm test
 - [ ] 文件稳定/改名 5 秒内收到 `download.completed`，且模型被唤醒（自测用 250ms 稳定阈值验证逻辑；默认 2 秒实测约 4.05 秒）
 - [ ] 重启 Coopanion 后同一文件不重报（`delivered.json` + 启动基线；自测覆盖）
 - [ ] 手动加/删监视目录立即生效（自测覆盖）
+- [ ] WebUI 面板在 World 页挂载、参数保存后热更新、目录增删与最近事件（沙箱里只验证声明、invoke 与产物形状，真机待验）
 - [ ] `watch_process` 登记 sleep 10 秒进程，12 秒内收到 `process.exited` 且退出码正确（自测验证事件到达；DSH 沙箱拿不到退出码，真机待验）
 - [ ] `stop()` 后无定时器/端口残留（自测覆盖，真机日志待看）
 - [x] 文字全中文，README 可照着装
 
-自测：`node selftest.ts`，23/23 通过。真机 Coopanion 安装、20 MB `curl` 验收和 GitHub 推送还没做，原因见下。
+自测：`node selftest.ts`，28/28 通过。真机 Coopanion 安装、20 MB `curl` 验收和 GitHub 推送还没做，原因见下。
 
 ---
 
 ## 非目标 / 已知限制
 
 - 不做下载器，不接管 curl / 浏览器 / Ghost Downloader。
-- 不做 WebUI 设置页，配置走工具。
 - 不做断点续传、哈希校验。
 - `download.stalled` 本轮只认「临时后缀文件长时间无变化」；没有预期大小时，无法判断一个直接写正式文件的下载是否「明显小于预期」。
 - 进程树只做「按父 PID 找后代 + 按名字匹配」，不做 Job Object 级跟踪；壳在子进程出现前就退出时可能来不及接管。
@@ -273,6 +304,7 @@ npm test
 ## 交付状态
 
 - 代码、自测、文件清单已完成并从本地 git 提交，已推送到 GitHub 私有仓库 `YizhimiaoYa-QAQ/cortico-world-completion-watch`。
+- 新增 WebUI 设置面板（`src/webui`、`dist/webui.{js,css}`）与 `npm run build:webui` 构建脚本。
 - 未安装进 Coopanion：安装要重启 Core，需先经 YizhimiaoYa 同意；本机也没有可用的审批通道。
 - 真机验收（20MB 下载 5 秒内唤醒、重启不重报、退出码、stop 无泄漏）等装好后再跑。
 

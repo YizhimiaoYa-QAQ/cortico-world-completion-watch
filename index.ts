@@ -15,8 +15,9 @@ import { lstat, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'no
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import type { ToolDef, World, WorldHost } from 'cortico/core/types.ts';
-import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
+import type { ConfigGroup, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type { Language } from 'cortico/core/language.ts';
+import type { WorldDefinition, WorldDescribe } from 'cortico/world.ts';
 
 const ID = 'download-watch';
 const EVENT_SOURCE = ID;
@@ -39,6 +40,8 @@ const DEFAULT_MAX_TEXT_CHARS = 2_000;
 const DEFAULT_BATCH_WINDOW_MS = 300;
 const DEFAULT_PROCESS_POLL_MS = 2_000;
 const HTTP_BODY_LIMIT = 64 * 1024;
+/** WebUI 最近事件表保留多少条。 */
+const RECENT_EVENT_LIMIT = 50;
 
 export interface DownloadWatchOptions {
   /** 完成判定的稳定时长，默认 2000ms。 */
@@ -59,6 +62,8 @@ export interface DownloadWatchOptions {
   batchWindowMs?: number;
   /** 进程轮询间隔，默认 2000ms。 */
   processPollMs?: number;
+  /** 测试用：活配置段；正式装配由 WorldContext 注入，热改立即生效。 */
+  cfg?: DownloadWatchConfig;
   /** 测试用：初始监视目录。 */
   defaultDirs?: string[];
   /** 测试用：是否启动 HTTP 上报口，默认 true。 */
@@ -67,6 +72,131 @@ export interface DownloadWatchOptions {
   fsWatch?: boolean;
   /** 测试用：日志。 */
   log?: (level: 'warn' | 'info', message: string, error?: unknown) => void;
+}
+
+/** `worlds.download-watch` 配置段；数值键都可热改。 */
+export interface DownloadWatchConfig {
+  enabled: boolean;
+  /** 完成判定的稳定时长，默认 2000ms。 */
+  stableMs?: number;
+  /** 全量扫描间隔，默认 2000ms。 */
+  scanIntervalMs?: number;
+  /** 同批完成事件的合并窗口，默认 300ms。 */
+  batchWindowMs?: number;
+  /** 临时文件多久没变化报 download.stalled，默认 5 分钟。 */
+  stalledAfterMs?: number;
+  /** 完成去重表（delivered.json）最多保留多少条，默认 500。 */
+  maxTrackedFiles?: number;
+}
+
+/** 老配置段没有这些键时也保持原来的取值。 */
+export const DOWNLOAD_WATCH_DEFAULTS = {
+  enabled: false,
+  stableMs: 2_000,
+  scanIntervalMs: 2_000,
+  batchWindowMs: 300,
+  stalledAfterMs: 5 * 60_000,
+  maxTrackedFiles: 500,
+} as const;
+
+/** 数值配置的合法区间，和 WebUI schema 一致；手改的 config.json 也夹回范围。 */
+const DOWNLOAD_WATCH_LIMITS: Readonly<Record<string, readonly [number, number]>> = {
+  stableMs: [100, 600_000],
+  scanIntervalMs: [200, 600_000],
+  batchWindowMs: [50, 60_000],
+  stalledAfterMs: [1_000, 86_400_000],
+  maxTrackedFiles: [10, 100_000],
+};
+
+/**
+ * 老配置段（只有 enabled）补上默认值，并把手改坏的数值夹回 schema 范围。
+ * 补在活对象上，框架配置页读到的才是默认值而不是 0；下一次保存会顺带落盘。
+ */
+function applyConfigDefaults(cfg: DownloadWatchConfig): void {
+  const target = cfg as unknown as Record<string, unknown>;
+  for (const [key, fallback] of Object.entries(DOWNLOAD_WATCH_DEFAULTS)) {
+    if (key === 'enabled') continue;
+    const value = target[key];
+    const range = DOWNLOAD_WATCH_LIMITS[key];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      target[key] = fallback;
+      continue;
+    }
+    const [min, max] = range;
+    target[key] = Math.min(max, Math.max(min, Math.round(value)));
+  }
+}
+
+/** 配置声明与 defaults() 的键一一对应；标题和说明按请求语言给。 */
+export function downloadWatchConfigGroup(language: Language = 'zh'): ConfigGroup {
+  const zh = language === 'zh' || language === 'zh-Hant';
+  return {
+    id: ID,
+    owner: `world:${ID}`,
+    schema: {
+      type: 'object',
+      title: zh ? '下载完成守望' : 'Download Watch',
+      description: zh
+        ? '判定完成和卡住的时间参数。保存后立即生效，不需要重启。'
+        : 'Timing for completion and stall detection. Changes apply immediately.',
+      properties: {
+        [`worlds.${ID}.stableMs`]: {
+          type: 'integer',
+          title: zh ? '稳定判定时长' : 'Stable for',
+          minimum: 100,
+          maximum: 600_000,
+          'x-hot': true,
+          'x-suffix': 'ms',
+          description: zh
+            ? '文件大小和修改时间连续这么久不变才算下载完成。默认 2000ms。'
+            : 'A file counts as complete after its size and mtime stay unchanged this long. Default 2000ms.',
+        },
+        [`worlds.${ID}.scanIntervalMs`]: {
+          type: 'integer',
+          title: zh ? '扫描间隔' : 'Scan interval',
+          minimum: 200,
+          maximum: 600_000,
+          'x-hot': true,
+          'x-suffix': 'ms',
+          description: zh
+            ? '多长时间全量扫描一次监视目录。默认 2000ms；fs.watch 事件会另外触发即时扫描。'
+            : 'How often to rescan watched folders. Default 2000ms; fs.watch events trigger extra scans.',
+        },
+        [`worlds.${ID}.batchWindowMs`]: {
+          type: 'integer',
+          title: zh ? '合批窗口' : 'Batch window',
+          minimum: 50,
+          maximum: 60_000,
+          'x-hot': true,
+          'x-suffix': 'ms',
+          description: zh
+            ? '同一批完成的文件合并成一条事件，最多等这么久。默认 300ms。'
+            : 'Completions found together are merged into one event within this window. Default 300ms.',
+        },
+        [`worlds.${ID}.stalledAfterMs`]: {
+          type: 'integer',
+          title: zh ? '卡住判定时长' : 'Stalled after',
+          minimum: 1_000,
+          maximum: 86_400_000,
+          'x-hot': true,
+          'x-suffix': 'ms',
+          description: zh
+            ? '临时下载文件多久没有变化就推 download.stalled。默认 300000ms（5 分钟）。'
+            : 'A temporary download file with no change for this long raises download.stalled. Default 300000ms (5 minutes).',
+        },
+        [`worlds.${ID}.maxTrackedFiles`]: {
+          type: 'integer',
+          title: zh ? '去重表上限' : 'Delivery log size',
+          minimum: 10,
+          maximum: 100_000,
+          'x-hot': true,
+          description: zh
+            ? 'delivered.json 最多保留多少条完成记录，超出丢最旧。默认 500。'
+            : 'How many delivered records to keep in delivered.json; the oldest are dropped. Default 500.',
+        },
+      },
+    },
+  };
 }
 
 interface FileInfo {
@@ -123,6 +253,55 @@ interface ProcessPayload {
   meta: Record<string, unknown>;
   alreadyExited: boolean;
 }
+
+/** 最近事件表的一行；给 WebUI 的 status/recentEvents 用。 */
+export interface DownloadWatchRecentEvent {
+  /** 带时区偏移的 ISO 时间。 */
+  at: string;
+  kind: 'completed' | 'stalled' | 'process';
+  name: string;
+  path?: string;
+  size?: number;
+  pid?: number;
+  exitCode?: number | null;
+}
+
+export interface DownloadWatchWatching {
+  pid: number;
+  label: string;
+  since: string;
+}
+
+export interface DownloadWatchStatus {
+  dirs: string[];
+  trackedFiles: number;
+  recentEvents: DownloadWatchRecentEvent[];
+  watching: DownloadWatchWatching[];
+  lastEventAt: string | null;
+  started: boolean;
+}
+
+export interface DownloadWatchSettings {
+  stableMs: number;
+  scanIntervalMs: number;
+  batchWindowMs: number;
+  stalledAfterMs: number;
+  maxTrackedFiles: number;
+}
+
+interface RecentEvent {
+  at: number;
+  kind: DownloadWatchRecentEvent['kind'];
+  name: string;
+  path?: string;
+  size?: number;
+  pid?: number;
+  exitCode?: number | null;
+}
+
+type DirectoryCheck =
+  | { ok: true; full: string }
+  | { ok: false; reason: 'required' | 'missing' | 'not-directory'; full: string };
 
 interface TrackedProcess {
   pid: number;
@@ -214,6 +393,12 @@ function formatDuration(ms: number): string {
 function clampText(text: string, limit = DEFAULT_MAX_TEXT_CHARS): string {
   if (text.length <= limit) return text;
   return `${text.slice(0, Math.max(0, limit - 1))}…`;
+}
+
+/** 活配置可能来自旧版本或手改的 config.json；非正数一律回退默认值。 */
+function positiveNumber(value: unknown, fallback: number): number {
+  const n = typeof value === 'number' ? value : Number.NaN;
+  return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
 /** 本机时区的 ISO 8601（带偏移），和 Core 的 nowIso 形状一致。 */
@@ -445,14 +630,13 @@ export class DownloadWatchWorld implements World {
 
   private readonly timezone: string;
   private readonly dataDir: string;
-  private readonly stableMs: number;
-  private readonly scanIntervalMs: number;
-  private readonly stallMs: number;
+  /** `worlds.download-watch` 的活引用：数值参数每次现读，热改立即生效。 */
+  private readonly cfg: DownloadWatchConfig;
+  /** 测试/嵌入用的显式覆盖；比活配置优先，保证老用例的取值不变。 */
+  private readonly overrides: DownloadWatchOptions;
   private readonly depth: number;
-  private readonly maxDelivered: number;
   private readonly pathRateLimitMs: number;
   private readonly maxTextChars: number;
-  private readonly batchWindowMs: number;
   private readonly processPollMs: number;
   private readonly defaultDirs: string[];
   private readonly httpEnabled: boolean;
@@ -464,6 +648,7 @@ export class DownloadWatchWorld implements World {
   private readonly watchers = new Map<string, FSWatcher>();
   private entries = new Map<string, TrackedFile>();
   private delivered: DeliveredRecord[] = [];
+  private recent: RecentEvent[] = [];
   private readonly deliveredKeys = new Set<string>();
   private readonly delivering = new Set<string>();
   private readonly deliveringPaths = new Set<string>();
@@ -475,6 +660,8 @@ export class DownloadWatchWorld implements World {
   private pendingCompletions: Completion[] = [];
   private batchTimer: ReturnType<typeof setTimeout> | undefined;
   private scanTimer: ReturnType<typeof setInterval> | undefined;
+  /** 当前扫描定时器对应的间隔，用来发现 cfg 热改。 */
+  private scanTimerMs = 0;
   private processTimer: ReturnType<typeof setInterval> | undefined;
   private scanDebounce: ReturnType<typeof setTimeout> | undefined;
   private scanning: Promise<void> | undefined;
@@ -493,19 +680,39 @@ export class DownloadWatchWorld implements World {
   constructor(timezone: string, dataDir: string, options: DownloadWatchOptions = {}) {
     this.timezone = timezone || 'Asia/Shanghai';
     this.dataDir = dataDir;
-    this.stableMs = options.stableMs ?? DEFAULT_STABLE_MS;
-    this.scanIntervalMs = options.scanIntervalMs ?? DEFAULT_SCAN_INTERVAL_MS;
-    this.stallMs = options.stallMs ?? DEFAULT_STALL_MS;
+    this.cfg = options.cfg ?? { enabled: false };
+    applyConfigDefaults(this.cfg);
+    this.overrides = options;
     this.depth = options.depth ?? DEFAULT_DEPTH;
-    this.maxDelivered = options.maxDelivered ?? DEFAULT_MAX_DELIVERED;
     this.pathRateLimitMs = options.pathRateLimitMs ?? DEFAULT_PATH_RATE_LIMIT_MS;
     this.maxTextChars = options.maxTextChars ?? DEFAULT_MAX_TEXT_CHARS;
-    this.batchWindowMs = options.batchWindowMs ?? DEFAULT_BATCH_WINDOW_MS;
     this.processPollMs = options.processPollMs ?? DEFAULT_PROCESS_POLL_MS;
     this.defaultDirs = options.defaultDirs ?? defaultDirectories();
     this.httpEnabled = options.http !== false;
     this.fsWatchEnabled = options.fsWatch !== false;
     this.debugLog = options.log;
+  }
+
+  /** 以下取值全部现读：改动 cfg 后，下一拍扫描/定时器重建时就生效。 */
+  private get stableMs(): number {
+    return positiveNumber(this.overrides.stableMs ?? this.cfg.stableMs, DEFAULT_STABLE_MS);
+  }
+
+  private get scanIntervalMs(): number {
+    return positiveNumber(this.overrides.scanIntervalMs ?? this.cfg.scanIntervalMs, DEFAULT_SCAN_INTERVAL_MS);
+  }
+
+  private get batchWindowMs(): number {
+    return positiveNumber(this.overrides.batchWindowMs ?? this.cfg.batchWindowMs, DEFAULT_BATCH_WINDOW_MS);
+  }
+
+  private get stallMs(): number {
+    return positiveNumber(this.overrides.stallMs ?? this.cfg.stalledAfterMs, DEFAULT_STALL_MS);
+  }
+
+  private get maxDelivered(): number {
+    const value = positiveNumber(this.overrides.maxDelivered ?? this.cfg.maxTrackedFiles, DEFAULT_MAX_DELIVERED);
+    return Math.max(1, Math.floor(value));
   }
 
   // ---- 生命周期 -----------------------------------------------------------
@@ -553,8 +760,7 @@ export class DownloadWatchWorld implements World {
         this.scanning = undefined;
       }
       for (const dir of this.dirs) this.addWatcher(dir);
-      this.scanTimer = setInterval(() => { this.requestScan(); }, this.scanIntervalMs);
-      this.scanTimer.unref?.();
+      this.syncScanTimer();
       this.processTimer = setInterval(() => { void this.tickProcesses(); }, this.processPollMs);
       this.processTimer.unref?.();
     } catch (error) {
@@ -577,6 +783,7 @@ export class DownloadWatchWorld implements World {
     if (this.scanDebounce) clearTimeout(this.scanDebounce);
     if (this.batchTimer) clearTimeout(this.batchTimer);
     this.scanTimer = undefined;
+    this.scanTimerMs = 0;
     this.processTimer = undefined;
     this.scanDebounce = undefined;
     this.batchTimer = undefined;
@@ -634,6 +841,7 @@ export class DownloadWatchWorld implements World {
     this.delivering.clear();
     this.deliveringPaths.clear();
     this.delivered = [];
+    this.recent = [];
     // 最后再扫一遍：stop 的 await 期间可能刚好有工具调用把记录塞进 processes。
     for (const record of this.processes.values()) {
       record.done = true;
@@ -690,28 +898,141 @@ export class DownloadWatchWorld implements World {
       return [`当前监视 ${this.dirs.length} 个目录：`, ...lines].join('\n');
     }
 
-    const raw = typeof args.path === 'string' ? args.path.trim() : '';
-    if (!raw) return 'add/remove 需要提供 path（目录绝对路径）。';
-    const full = resolve(raw);
     if (action === 'add') {
-      if (this.dirs.some((dir) => normalizePath(dir) === normalizePath(full))) {
-        return `${full} 已经在监视列表里了。`;
-      }
-      try {
-        const info = await stat(full);
-        if (!info.isDirectory()) return `${full} 不是目录。`;
-      } catch {
-        return `${full} 不存在或不可访问。`;
-      }
-      this.dirs = uniqueDirs([...this.dirs, full]);
-      await this.saveSettings();
-      this.addWatcher(full);
-      await this.scanAll(true, [full]);
-      return `已添加监视目录：${full}。立即生效。`;
+      const check = await this.checkDirectory(args.path);
+      if (!check.ok) return this.directoryError(check, true);
+      const result = await this.addDirectory(check.full);
+      return result.already
+        ? `${result.full} 已经在监视列表里了。`
+        : `已添加监视目录：${result.full}。立即生效。`;
     }
 
+    if (typeof args.path !== 'string' || !args.path.trim()) {
+      return 'add/remove 需要提供 path（目录绝对路径）。';
+    }
+    const full = resolve(args.path.trim());
+    if (!(await this.removeDirectory(full))) return `${full} 不在监视列表里。`;
+    return `已移除监视目录：${full}。立即生效。`;
+  }
+
+  // ---- WebUI --------------------------------------------------------------
+
+  webUi(language: Language = 'zh'): WorldWebUiDecl {
+    const zh = language === 'zh' || language === 'zh-Hant';
+    return {
+      label: zh ? '下载完成守望' : 'Download Watch',
+      panels: [{
+        id: 'settings',
+        title: zh ? '设置' : 'Settings',
+        description: zh
+          ? '查看守望状态、调整判定参数、增删监视目录。'
+          : 'Watch status, tuning, and monitored folders.',
+      }],
+      config: [downloadWatchConfigGroup(language)],
+      invoke: async (panel, method, args) => {
+        if (panel !== 'settings') {
+          throw new Error(zh ? `未知面板：${panel}` : `Unknown panel: ${panel}`);
+        }
+        switch (method) {
+          case 'status':
+            return this.webUiStatus();
+          case 'config':
+            return this.webUiSettings();
+          case 'recentEvents':
+            return this.recentViews(typeof args[0] === 'number' ? args[0] : undefined);
+          case 'addDir':
+            return this.webUiAddDir(args[0], zh);
+          case 'removeDir':
+            return this.webUiRemoveDir(args[0], zh);
+          default:
+            throw new Error(zh ? `不支持的方法：${method}` : `Unsupported method: ${method}`);
+        }
+      },
+    };
+  }
+
+  private webUiSettings(): DownloadWatchSettings {
+    return {
+      stableMs: this.stableMs,
+      scanIntervalMs: this.scanIntervalMs,
+      batchWindowMs: this.batchWindowMs,
+      stalledAfterMs: this.stallMs,
+      maxTrackedFiles: this.maxDelivered,
+    };
+  }
+
+  private webUiStatus(): DownloadWatchStatus {
+    return {
+      dirs: [...this.dirs],
+      trackedFiles: this.entries.size,
+      recentEvents: this.recentViews(),
+      watching: [...this.processes.values()].map((record) => ({
+        pid: record.pid,
+        label: record.label || record.targetName || `PID ${record.pid}`,
+        since: isoNow(this.timezone, new Date(record.startedAt)),
+      })),
+      lastEventAt: this.recent.length ? isoNow(this.timezone, new Date(this.recent[0].at)) : null,
+      started: this.started,
+    };
+  }
+
+  private async webUiAddDir(raw: unknown, zh: boolean): Promise<{ ok: true; path: string; added: boolean; dirs: string[] }> {
+    const check = await this.checkDirectory(raw);
+    if (!check.ok) throw new Error(this.directoryError(check, zh));
+    const result = await this.addDirectory(check.full);
+    return { ok: true, path: result.full, added: !result.already, dirs: [...this.dirs] };
+  }
+
+  private async webUiRemoveDir(raw: unknown, zh: boolean): Promise<{ ok: true; path: string; dirs: string[] }> {
+    if (typeof raw !== 'string' || !raw.trim()) {
+      throw new Error(zh ? '目录路径不能为空。' : 'The directory path is empty.');
+    }
+    const full = resolve(raw.trim());
+    if (!(await this.removeDirectory(full))) {
+      throw new Error(zh ? `${full} 不在监视列表里。` : `${full} is not in the watch list.`);
+    }
+    return { ok: true, path: full, dirs: [...this.dirs] };
+  }
+
+  /** 目录校验结果；addDir 与目录工具共用，把文案留给调用方。 */
+  private async checkDirectory(raw: unknown): Promise<DirectoryCheck> {
+    if (typeof raw !== 'string' || !raw.trim()) return { ok: false, reason: 'required', full: '' };
+    const full = resolve(raw.trim());
+    let info;
+    try {
+      info = await stat(full);
+    } catch {
+      return { ok: false, reason: 'missing', full };
+    }
+    if (!info.isDirectory()) return { ok: false, reason: 'not-directory', full };
+    return { ok: true, full };
+  }
+
+  private directoryError(check: DirectoryCheck, zh: boolean): string {
+    if (check.reason === 'required') return zh ? '目录路径不能为空。' : 'The directory path is empty.';
+    if (check.reason === 'missing') {
+      return zh ? `目录不存在或不可访问：${check.full}` : `Directory does not exist or is not accessible: ${check.full}`;
+    }
+    return zh ? `不是目录：${check.full}` : `Not a directory: ${check.full}`;
+  }
+
+  private async addDirectory(full: string): Promise<{ full: string; already: boolean }> {
+    if (this.dirs.some((dir) => normalizePath(dir) === normalizePath(full))) {
+      return { full, already: true };
+    }
+    this.dirs = uniqueDirs([...this.dirs, full]);
+    await this.saveSettings();
+    // 未启动时只记配置，watcher 与基线扫描留给下一次 startNow。
+    if (this.started && !this.stopping) {
+      this.addWatcher(full);
+      await this.scanAll(true, [full]);
+    }
+    return { full, already: false };
+  }
+
+  private async removeDirectory(full: string): Promise<boolean> {
     const index = this.dirs.findIndex((dir) => normalizePath(dir) === normalizePath(full));
-    if (index < 0) return `${full} 不在监视列表里。`;
+    if (index < 0) return false;
     this.dirs.splice(index, 1);
     const watcher = this.watchers.get(normalizePath(full));
     if (watcher) {
@@ -723,7 +1044,7 @@ export class DownloadWatchWorld implements World {
       if (within(full, file) && !this.dirs.some((dir) => within(dir, file))) this.entries.delete(file);
     }
     await this.saveSettings();
-    return `已移除监视目录：${full}。立即生效。`;
+    return true;
   }
 
   private async toolStatus(): Promise<string> {
@@ -807,6 +1128,23 @@ export class DownloadWatchWorld implements World {
   }
 
   // ---- 目录扫描 -----------------------------------------------------------
+
+  /**
+   * 让扫描定时器跟上当前的 scanIntervalMs。
+   * 配置热改后不用重启：下一拍先按新值重建定时器，再按新节奏扫描。
+   */
+  private syncScanTimer(): void {
+    if (!this.started || this.stopping) return;
+    const interval = this.scanIntervalMs;
+    if (this.scanTimer !== undefined && this.scanTimerMs === interval) return;
+    if (this.scanTimer) clearInterval(this.scanTimer);
+    this.scanTimerMs = interval;
+    this.scanTimer = setInterval(() => {
+      this.syncScanTimer();
+      this.requestScan();
+    }, interval);
+    this.scanTimer.unref?.();
+  }
 
   private requestScan(): void {
     if (!this.started || this.stopping) return;
@@ -1564,6 +1902,59 @@ export class DownloadWatchWorld implements World {
 
   // ---- 事件、设置、持久化 -------------------------------------------------
 
+  /** 送出去的事件按新到旧留档，给 WebUI 的最近事件表。 */
+  private recentViews(limit?: number): DownloadWatchRecentEvent[] {
+    let count = RECENT_EVENT_LIMIT;
+    if (typeof limit === 'number' && Number.isFinite(limit)) {
+      count = Math.min(RECENT_EVENT_LIMIT, Math.max(1, Math.trunc(limit)));
+    }
+    return this.recent.slice(0, count).map((event) => ({
+      at: isoNow(this.timezone, new Date(event.at)),
+      kind: event.kind,
+      name: event.name,
+      ...(event.path ? { path: event.path } : {}),
+      ...(event.size !== undefined ? { size: event.size } : {}),
+      ...(event.pid !== undefined ? { pid: event.pid } : {}),
+      ...(event.exitCode !== undefined ? { exitCode: event.exitCode } : {}),
+    }));
+  }
+
+  /** 事件真送出去之后才记；推送失败重试时不重复计入。 */
+  private recordRecent(type: string, meta: Record<string, unknown>): void {
+    const at = Date.now();
+    const added: RecentEvent[] = [];
+    if (type === 'download.completed' || type === 'download.stalled') {
+      const kind = type === 'download.completed' ? 'completed' as const : 'stalled' as const;
+      const files = Array.isArray(meta.files) ? meta.files : [];
+      for (const item of files) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const value = item as Record<string, unknown>;
+        if (typeof value.path !== 'string') continue;
+        added.push({
+          at,
+          kind,
+          name: basename(value.path),
+          path: value.path,
+          ...(typeof value.size === 'number' && Number.isFinite(value.size) ? { size: value.size } : {}),
+        });
+      }
+    } else if (type === 'process.exited') {
+      const label = typeof meta.label === 'string' && meta.label ? meta.label : undefined;
+      const name = typeof meta.name === 'string' && meta.name ? meta.name : undefined;
+      const pid = typeof meta.pid === 'number' ? meta.pid : undefined;
+      added.push({
+        at,
+        kind: 'process',
+        name: label || name || (pid ? `PID ${pid}` : '进程'),
+        ...(pid !== undefined ? { pid } : {}),
+        exitCode: typeof meta.exitCode === 'number' ? meta.exitCode : null,
+      });
+    }
+    if (!added.length) return;
+    this.recent.unshift(...added);
+    if (this.recent.length > RECENT_EVENT_LIMIT) this.recent.length = RECENT_EVENT_LIMIT;
+  }
+
   private async pushEvent(type: string, text: string, meta: Record<string, unknown>, sender: string): Promise<boolean> {
     const host = this.host;
     if (!host || this.stopping) return false;
@@ -1576,6 +1967,7 @@ export class DownloadWatchWorld implements World {
         text: clampText(text, this.maxTextChars),
         meta,
       }, { trigger: 'flush' });
+      this.recordRecent(type, meta);
       return true;
     } catch (error) {
       this.warn(`推送 ${type} 失败`, error);
@@ -1698,12 +2090,16 @@ export class DownloadWatchWorld implements World {
 // 定义
 // ---------------------------------------------------------------------------
 
-const definition: WorldDefinition<WorldSection> = {
+const definition: WorldDefinition<DownloadWatchConfig> = {
   id: ID,
   get label() { return '下载完成守望'; },
-  defaults: () => ({ enabled: false }),
-  // 和其他 World 一样，在公共 dataDir 下用世界 id 开自己的子目录，避免文件互相覆盖。
-  create: (ctx) => new DownloadWatchWorld(ctx.timezone, join(ctx.dataDir || ctx.botDir || ctx.repoRoot, ID)),
+  defaults: () => ({ ...DOWNLOAD_WATCH_DEFAULTS }),
+  // ctx.cfg 是 worlds.download-watch 的活引用：WebUI 改完下一拍就按新值跑。
+  create: (ctx) => new DownloadWatchWorld(
+    ctx.timezone,
+    join(ctx.dataDir || ctx.botDir || ctx.repoRoot, ID),
+    { cfg: ctx.cfg },
+  ),
   describe,
 };
 

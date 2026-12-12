@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 — 2026-12-12
+
+新增 World 页 WebUI 设置面板。
+
+- `webUi()` 声明：`settings` 面板、`download-watch` 配置组，以及 `status` / `config` / `addDir` / `removeDir` / `recentEvents` invoke 方法。
+- 五个判定参数改为从 `worlds.download-watch.*` 活配置现读，默认值与老配置段兼容；扫描间隔热改后下一拍重建定时器。
+- 浏览器端面板：状态卡、参数表单（`ctx.setConfig`）、目录列表（本机目录选择器 + 二次确认）、最近事件表，5 秒自动刷新，中英文按 `ctx.language`。
+- 构建：`npm run build:webui` 产出 `dist/webui.js` / `dist/webui.css`，登记到 `package.json` 的 `cortico.webUiClient` / `cortico.webUiStyle`。
+- 自测 23 → 28：新增声明形状、invoke、`stableMs` 热更新、配置键与 defaults 一致、产物可挂载五项。
+
 ## 0.1.0 — 2026-12-12
 
 首个版本。

@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "cortico-world-download-watch",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": false,
   "description": "Coopanion World：文件落盘、临时文件改名或进程退出时，立即用 flush 事件把模型叫醒。",
@@ -16,6 +16,8 @@
     "icon": "icon.svg",
     "describe": "describe.json",
     "displayName": "Download Watch",
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css",
     "tags": [
       "apps"
     ],
@@ -32,6 +34,8 @@
   },
   "files": [
     "index.ts",
+    "src",
+    "dist",
     "describe.json",
     "icon.svg",
     "selftest.ts",
@@ -40,6 +44,7 @@
     "LICENSE"
   ],
   "scripts": {
+    "build:webui": "esbuild src/webui/client.ts --bundle --format=esm --platform=browser --outdir=dist --entry-names=webui --minify",
     "test": "node selftest.ts",
     "test:node": "node --test selftest.ts",
     "selftest": "node selftest.ts"
@@ -64,5 +69,8 @@
   "homepage": "https://github.com/YizhimiaoYa-QAQ/cortico-world-completion-watch#readme",
   "bugs": {
     "url": "https://github.com/YizhimiaoYa-QAQ/cortico-world-completion-watch/issues"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }
