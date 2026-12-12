@@ -1,4 +1,4 @@
-﻿# cortico-world-download-watch（下载完成守望）
+﻿# cortico-world-completion-watch（完成提醒）
 
 > GitHub 仓库：<https://github.com/YizhimiaoYa-QAQ/cortico-world-completion-watch>（公开仓库；见文末「交付状态」）
 
@@ -23,7 +23,7 @@
 
 同一批（同一个约 2 秒的扫描周期，外加 300ms 的合并窗口）完成多个文件时，会合并成一条事件；单条正文上限 2000 字，超出只列前 20 个，再写「等 N 个」。
 
-所有运行文件都在 `ctx.dataDir` 下的世界子目录里：`<dataDir>\download-watch\{settings,delivered,endpoint}.json`。本机即 `G:\coopanion\data\home\companion\data\download-watch\`。
+所有运行文件都在 `ctx.dataDir` 下的世界子目录里：`<dataDir>\completion-watch\{settings,delivered,endpoint}.json`。本机即 `G:\coopanion\data\home\companion\data\completion-watch\`。
 
 ---
 
@@ -56,17 +56,17 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 装完检查依赖里出现：
 
 ```json
-"cortico-world-download-watch": "link:G:\\projects\\cortico-world-completion-watch"
+"cortico-world-completion-watch": "link:G:\\projects\\cortico-world-completion-watch"
 ```
 
-如果走 npm 发布版，则用 `pnpm add cortico-world-download-watch@0.1.0`。
+如果走 npm 发布版，则用 `pnpm add cortico-world-completion-watch@0.1.0`。
 
 ### 3. 登记世界归属
 
-编辑 `G:\coopanion\data\extensions\world-owners.json`，加一行（id 必须和 `index.ts` 里的 `download-watch` 一致）：
+编辑 `G:\coopanion\data\extensions\world-owners.json`，加一行（id 必须和 `index.ts` 里的 `completion-watch` 一致）：
 
 ```json
-"download-watch": "cortico-world-download-watch"
+"completion-watch": "cortico-world-completion-watch"
 ```
 
 ### 4. 启用
@@ -74,7 +74,7 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 编辑 `G:\coopanion\data\home\companion\config.json`，在 `worlds` 里加：
 
 ```json
-"download-watch": {
+"completion-watch": {
   "enabled": true
 }
 ```
@@ -91,7 +91,7 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 
 ### 卸载
 
-三处一起清，少一处都会留残余：依赖、`world-owners.json`、`config.json` 的 `worlds.download-watch`。然后重启。
+三处一起清，少一处都会留残余：依赖、`world-owners.json`、`config.json` 的 `worlds.completion-watch`。然后重启。
 
 ---
 
@@ -105,7 +105,7 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 {"action": "remove", "path": "D:\\Downloads"}
 ```
 
-- 修改立即生效，不用重启；`<dataDir>\download-watch\settings.json` 会记住。
+- 修改立即生效，不用重启；`<dataDir>\completion-watch\settings.json` 会记住。
 - 默认目录：当前用户的 `Downloads`、`Desktop`、`G:\coopanion\data\tmp`（不存在的默认目录自动跳过）。
 - 每个目录只扫 3 层，跳过隐藏目录（`.` 开头、`$RECYCLE.BIN`、`System Volume Information`）、`.git`、`node_modules`。
 
@@ -134,14 +134,14 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 
 ## WebUI 设置面板
 
-World 页的「下载完成守望」有 `settings` 面板（`webUi()` 声明 + `dist/webui.js` / `dist/webui.css`）：
+World 页的「完成提醒」有 `settings` 面板（`webUi()` 声明 + `dist/webui.js` / `dist/webui.css`）：
 
 - **守望状态**：监视目录数、跟踪文件数、最近一次事件时间、监视中的进程数。
 - **判定参数**：稳定判定时长、扫描间隔、合批窗口、卡住判定时长、去重表上限。保存走框架配置面（校验、热更新、持久化都由框架负责），改完下一拍生效，不用重启。
 - **监视目录**：列表 + 二次确认删除；「添加目录」调本机目录选择器。新增目录先建基线，不会把已有文件当新下载上报。
 - **最近事件**：最近 50 条完成 / 卡住 / 进程退出，5 秒自动刷新，卸载面板自动停。
 
-配置键都在 `worlds.download-watch.*`，老配置段缺少这些键时按默认值运行：
+配置键都在 `worlds.completion-watch.*`，老配置段缺少这些键时按默认值运行：
 
 | 键 | 默认 | 说明 |
 |---|---|---|
@@ -167,13 +167,13 @@ npm run build:webui
 World 启动时会在 `127.0.0.1` 上监听一个系统分配端口，把 `{url, token}` 写进：
 
 ```text
-<dataDir>\download-watch\endpoint.json
+<dataDir>\completion-watch\endpoint.json
 ```
 
 模型自己起下载时，下完直接「交作业」：
 
 ```powershell
-$ep = Get-Content 'G:\coopanion\data\home\companion\data\download-watch\endpoint.json' -Raw | ConvertFrom-Json
+$ep = Get-Content 'G:\coopanion\data\home\companion\data\completion-watch\endpoint.json' -Raw | ConvertFrom-Json
 $body = @{
   path      = 'C:\Users\chese\Downloads\model.gguf'
   size      = (Get-Item 'C:\Users\chese\Downloads\model.gguf').Length
@@ -192,7 +192,7 @@ Invoke-RestMethod -Method Post -Uri $ep.url -Headers @{ Authorization = "Bearer 
 - 同一 `路径|大小|mtime` 不重复推；同一路径 30 秒内最多一条。
 - `stop()` 会关监听并删掉 `endpoint.json`。
 
-> 本机 `ctx.dataDir` 是 `G:\coopanion\data\home\companion\data`；本 World 用它的 `download-watch` 子目录，即 `G:\coopanion\data\home\companion\data\download-watch\`。以 `endpoint.json` 实际位置为准。
+> 本机 `ctx.dataDir` 是 `G:\coopanion\data\home\companion\data`；本 World 用它的 `completion-watch` 子目录，即 `G:\coopanion\data\home\companion\data\completion-watch\`。以 `endpoint.json` 实际位置为准。
 
 ---
 
@@ -203,7 +203,7 @@ Invoke-RestMethod -Method Post -Uri $ep.url -Headers @{ Authorization = "Bearer 
 - **临时后缀**：`.crdownload` `.part` `.partial` `.download` `.opdownload` `.tmp` `.!qb` `.aria2`。
 - **伴生临时文件**：同目录里名字以正式文件名开头、或去掉临时后缀后同名的文件。比如 `movie.zip.crdownload` 会阻止 `movie.zip` 提前判完成。
 - **扫描**：`fs.watch(dir, {recursive:true})` 触发 + 每 2 秒全量扫描兜底；扫描只读 `size/mtime`，不读文件内容。
-- **去重**：已上报的完成项按 `路径|大小|mtime` 记入 `<dataDir>\download-watch\delivered.json`，重启后不重报；最多 500 条，超出丢最旧；同一路径 30 秒内最多一条。扫描和 HTTP 上报并发时用同步占位保证只推一次。
+- **去重**：已上报的完成项按 `路径|大小|mtime` 记入 `<dataDir>\completion-watch\delivered.json`，重启后不重报；最多 500 条，超出丢最旧；同一路径 30 秒内最多一条。扫描和 HTTP 上报并发时用同步占位保证只推一次。
 - **重试**：`download.stalled` / `process.exited` 推送失败不会直接丢，下一拍再试；`delivered.json` 只在推送成功后落账。
 - **启动基线**：启动时已经在监视目录里的旧文件只建基线、不补报，避免刷屏；启动后新出现或发生变化才算。
 
@@ -218,7 +218,7 @@ Invoke-RestMethod -Method Post -Uri $ep.url -Headers @{ Authorization = "Bearer 
 3. 文件是不是 5 分钟内一直带着临时后缀？看 `download_watch_status`。
 4. 看 Core 日志里有没有 `下载守望` / `目录扫描失败` / `fs.watch` 相关 warning。
 5. World 是否 `enabled: true`，`world-owners.json` 和依赖是否都改了。
-6. `<dataDir>\download-watch\delivered.json` 里已有 `路径|大小|mtime` 的旧记录时不会重报；确认不是同一个文件。
+6. `<dataDir>\completion-watch\delivered.json` 里已有 `路径|大小|mtime` 的旧记录时不会重报；确认不是同一个文件。
 
 ### 事件到了但模型没被叫醒
 

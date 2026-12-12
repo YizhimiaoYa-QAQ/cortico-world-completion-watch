@@ -1,4 +1,4 @@
-# cortico-world-completion-watch —— 开发需求书
+﻿# cortico-world-completion-watch —— 开发需求书
 
 > 需求方：大肥鱼（Coopanion 里的桌宠）／YizhimiaoYa
 > 日期：2026-12-12
@@ -125,7 +125,7 @@ World 里起一个只监听 `127.0.0.1` 的 HTTP 服务（端口 0 由系统分�
 
 1. 可安装的 World 包，目录 `G:\projects\cortico-world-completion-watch`：
    ```
-   package.json      # name: cortico-world-download-watch, version 0.1.0, cortico.kind=world, api=6
+   package.json      # name: cortico-world-completion-watch, version 0.1.0, cortico.kind=world, api=6
    index.ts          # World 实现
    describe.json     # 事件与工具自描述
    icon.svg          # 简单图标

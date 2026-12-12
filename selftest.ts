@@ -1,4 +1,4 @@
-/**
+﻿/**
  * 自测：不依赖 Coopanion 宿主，用假 WorldHost 直接跑真实扫描/去重/HTTP/进程监视。
  *
  *   node --test selftest.ts
@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type { WorldHost } from 'cortico/core/types.ts';
-import { DownloadWatchWorld, describe, isoNow, type DownloadWatchOptions } from './index.ts';
+import { CompletionWatchWorld, describe, isoNow, type CompletionWatchOptions } from './index.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -27,7 +27,7 @@ interface CapturedEvent {
 }
 
 interface Harness {
-  world: DownloadWatchWorld;
+  world: CompletionWatchWorld;
   root: string;
   dataDir: string;
   watchDir: string;
@@ -83,16 +83,16 @@ async function waitForAsync(check: () => Promise<boolean>, timeoutMs = 5_000, la
 
 async function createHarness(
   t: { after: (fn: () => Promise<void>) => void },
-  extra: DownloadWatchOptions = {},
+  extra: CompletionWatchOptions = {},
   hostOptions: { delayMs?: number; failOnceTypes?: string[] } = {},
 ): Promise<Harness> {
-  const root = await mkdtemp(join(tmpdir(), 'download-watch-selftest-'));
+  const root = await mkdtemp(join(tmpdir(), 'completion-watch-selftest-'));
   const dataDir = join(root, 'data');
   const watchDir = join(root, 'watch');
   await mkdir(watchDir, { recursive: true });
   const events: CapturedEvent[] = [];
   const warnings: string[] = [];
-  const world = new DownloadWatchWorld('Asia/Shanghai', dataDir, {
+  const world = new CompletionWatchWorld('Asia/Shanghai', dataDir, {
     defaultDirs: [watchDir],
     scanIntervalMs: 50,
     stableMs: 250,
@@ -127,7 +127,7 @@ test('稳定判定：写完停 2 秒（测试里 250ms）后判完成，并只�
   await waitFor(() => completedFor(events, 'stable.bin').length === 1, 5_000, 'download.completed');
   const event = completedFor(events, 'stable.bin')[0];
   assert.equal(event.trigger, 'flush', '完成事件必须是 flush');
-  assert.equal(event.source, 'download-watch');
+  assert.equal(event.source, 'completion-watch');
   assert.match(event.text, /下载完成/);
   assert.match(event.text, /stable\.bin/);
   assert.match(event.text, /4\.0 KB|4096 B/);
@@ -454,18 +454,18 @@ test('stop：watch_process 不再登记新 PID，也不留孤儿记录', async (
 // ---------------------------------------------------------------------------
 
 test('重启：同一个文件第二次启动不重复上报（同一实例 stop→start）', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'download-watch-restart-'));
+  const root = await mkdtemp(join(tmpdir(), 'completion-watch-restart-'));
   const dataDir = join(root, 'data');
   const watchDir = join(root, 'watch');
   await mkdir(watchDir, { recursive: true });
-  const options: DownloadWatchOptions = {
+  const options: CompletionWatchOptions = {
     defaultDirs: [watchDir], scanIntervalMs: 50, stableMs: 250,
     batchWindowMs: 20, processPollMs: 50, pathRateLimitMs: 0, http: false,
   };
 
   try {
     const firstEvents: CapturedEvent[] = [];
-    const world = new DownloadWatchWorld('Asia/Shanghai', dataDir, options);
+    const world = new CompletionWatchWorld('Asia/Shanghai', dataDir, options);
     await world.start(fakeHost(firstEvents, []));
     const file = join(watchDir, 'persisted.bin');
     await writeFile(file, Buffer.alloc(512, 6));
@@ -486,12 +486,12 @@ test('重启：同一个文件第二次启动不重复上报（同一实例 stop
 });
 
 test('start/stop 并发：stop 等 start 完成后清理，不残留端口和 endpoint', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'download-watch-race-'));
+  const root = await mkdtemp(join(tmpdir(), 'completion-watch-race-'));
   const dataDir = join(root, 'data');
   const watchDir = join(root, 'watch');
   await mkdir(watchDir, { recursive: true });
   const events: CapturedEvent[] = [];
-  const world = new DownloadWatchWorld('Asia/Shanghai', dataDir, {
+  const world = new CompletionWatchWorld('Asia/Shanghai', dataDir, {
     defaultDirs: [watchDir], scanIntervalMs: 50, stableMs: 250,
     batchWindowMs: 20, processPollMs: 50, pathRateLimitMs: 0, http: true,
   });
@@ -535,16 +535,16 @@ test('自描述：describe.json、describe 导出与 tools() 一致', async (t) 
 
 test('定义：WorldDefinition 可按 Core 上下文构造，默认 disabled', async () => {
   const definition = (await import('./index.ts')).default;
-  assert.equal(definition.id, 'download-watch');
+  assert.equal(definition.id, 'completion-watch');
   assert.equal(definition.defaults().enabled, false);
-  const root = await mkdtemp(join(tmpdir(), 'download-watch-define-'));
+  const root = await mkdtemp(join(tmpdir(), 'completion-watch-define-'));
   try {
     const instance = definition.create({
-      id: 'download-watch', cfg: { enabled: false }, timezone: 'UTC', botName: 'test',
+      id: 'completion-watch', cfg: { enabled: false }, timezone: 'UTC', botName: 'test',
       botDir: root, packageDir: HERE, dataDir: root, repoRoot: root,
       secret: () => '', storeSecret: () => undefined, persist: () => undefined, restart: async () => undefined,
     } as never);
-    assert.equal(instance.id, 'download-watch');
+    assert.equal(instance.id, 'completion-watch');
     assert.equal(instance.tools().length, 4);
     assert.deepEqual(instance.envPromptVars(), {});
   } finally {
@@ -566,11 +566,11 @@ test('时间戳：ISO 偏移按配置时区，东区为正', () => {
 // 13. WebUI：声明、invoke、热更新与产物
 // ---------------------------------------------------------------------------
 
-test('WebUI 声明：settings 面板与 download-watch 配置组形状合法', async (t) => {
+test('WebUI 声明：settings 面板与 completion-watch 配置组形状合法', async (t) => {
   const { world } = await createHarness(t);
   const decl = world.webUi('zh');
   assert.ok(decl, '应实现 webUi()');
-  assert.equal(decl.label, '下载完成守望');
+  assert.equal(decl.label, '完成提醒');
   assert.equal(decl.panels?.length, 1);
   const panel = decl.panels![0];
   assert.equal(panel.id, 'settings');
@@ -581,20 +581,20 @@ test('WebUI 声明：settings 面板与 download-watch 配置组形状合法', a
 
   assert.equal(decl.config?.length, 1);
   const group = decl.config![0];
-  assert.equal(group.id, 'download-watch');
-  assert.equal(group.owner, 'world:download-watch');
+  assert.equal(group.id, 'completion-watch');
+  assert.equal(group.owner, 'world:completion-watch');
   assert.equal(group.schema.type, 'object');
   assert.ok(group.schema.title);
   const expected = [
-    'worlds.download-watch.batchWindowMs',
-    'worlds.download-watch.maxTrackedFiles',
-    'worlds.download-watch.scanIntervalMs',
-    'worlds.download-watch.stableMs',
-    'worlds.download-watch.stalledAfterMs',
+    'worlds.completion-watch.batchWindowMs',
+    'worlds.completion-watch.maxTrackedFiles',
+    'worlds.completion-watch.scanIntervalMs',
+    'worlds.completion-watch.stableMs',
+    'worlds.completion-watch.stalledAfterMs',
   ].sort();
   assert.deepEqual(Object.keys(group.schema.properties).sort(), expected);
   for (const [path, prop] of Object.entries(group.schema.properties)) {
-    assert.match(path, /^worlds\.download-watch\./);
+    assert.match(path, /^worlds\.completion-watch\./);
     assert.equal(prop.type, 'integer');
     assert.ok(prop.title, `${path} 需要 title`);
     assert.ok(prop.description, `${path} 需要 description`);
@@ -604,13 +604,13 @@ test('WebUI 声明：settings 面板与 download-watch 配置组形状合法', a
     assert.equal(prop['x-hot'], true, `${path} 应声明热更新`);
   }
   for (const key of ['stableMs', 'scanIntervalMs', 'batchWindowMs', 'stalledAfterMs']) {
-    assert.equal(group.schema.properties[`worlds.download-watch.${key}`]['x-suffix'], 'ms', `${key} 应带 ms 单位`);
+    assert.equal(group.schema.properties[`worlds.completion-watch.${key}`]['x-suffix'], 'ms', `${key} 应带 ms 单位`);
   }
   // 英文声明同样齐备，label 按语言。
   const en = world.webUi('en');
-  assert.equal(en.label, 'Download Watch');
+  assert.equal(en.label, 'Completion Watch');
   assert.equal(en.panels?.[0].id, 'settings');
-  assert.equal(en.config?.[0].id, 'download-watch');
+  assert.equal(en.config?.[0].id, 'completion-watch');
 });
 
 test('WebUI invoke：status / config / addDir / removeDir / recentEvents', async (t) => {
@@ -671,13 +671,13 @@ test('WebUI invoke：status / config / addDir / removeDir / recentEvents', async
 });
 
 test('WebUI 热更新：cfg.stableMs 改了之后判定时间真的变了', async (t) => {
-  const root = await mkdtemp(join(tmpdir(), 'download-watch-hot-'));
+  const root = await mkdtemp(join(tmpdir(), 'completion-watch-hot-'));
   const dataDir = join(root, 'data');
   const watchDir = join(root, 'watch');
   await mkdir(watchDir, { recursive: true });
   const events: CapturedEvent[] = [];
   const cfg = { enabled: true, stableMs: 1_500 };
-  const world = new DownloadWatchWorld('Asia/Shanghai', dataDir, {
+  const world = new CompletionWatchWorld('Asia/Shanghai', dataDir, {
     cfg,
     defaultDirs: [watchDir],
     scanIntervalMs: 50,
@@ -730,7 +730,7 @@ test('WebUI 配置声明与 defaults() 的键和默认值一致', async (t) => {
 
   // 老配置段只有 enabled 时，构造时补默认值，读出来的仍是原来的取值。
   const oldCfg = { enabled: true };
-  const oldWorld = new DownloadWatchWorld('UTC', join(tmpdir(), 'download-watch-old-config'), {
+  const oldWorld = new CompletionWatchWorld('UTC', join(tmpdir(), 'completion-watch-old-config'), {
     cfg: oldCfg,
     defaultDirs: [],
     http: false,

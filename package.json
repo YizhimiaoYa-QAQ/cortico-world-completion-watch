@@ -1,5 +1,5 @@
-{
-  "name": "cortico-world-download-watch",
+﻿{
+  "name": "cortico-world-completion-watch",
   "version": "0.2.0",
   "type": "module",
   "private": false,
@@ -15,7 +15,7 @@
     "api": 6,
     "icon": "icon.svg",
     "describe": "describe.json",
-    "displayName": "Download Watch",
+    "displayName": "Completion Watch",
     "webUiClient": "dist/webui.js",
     "webUiStyle": "dist/webui.css",
     "tags": [
@@ -23,11 +23,11 @@
     ],
     "locales": {
       "zh": {
-        "displayName": "下载完成守望",
+        "displayName": "完成提醒",
         "description": "监视下载目录：文件落盘稳定或临时文件改名后立即推送 download.completed；临时文件卡住推送 download.stalled；登记 PID 后进程退出立即推送 process.exited。全部使用 flush，直接叫醒模型。"
       },
       "en": {
-        "displayName": "Download Watch",
+        "displayName": "Completion Watch",
         "description": "Watches download folders and PIDs. Pushes flush events when a file is stable on disk, a temporary file is renamed, a download stalls, or a watched process exits."
       }
     }

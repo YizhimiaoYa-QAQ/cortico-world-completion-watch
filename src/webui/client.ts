@@ -1,5 +1,5 @@
-/**
- * 下载完成守望的设置面板。
+﻿/**
+ * 完成提醒的设置面板。
  *
  * 状态卡、参数表单、监视目录和最近事件都走 WebUiPanelContext：
  * 参数写回 config（框架负责校验/热更新/持久化），目录增删走 invoke。
@@ -183,7 +183,7 @@ function uiLanguage(language: string): 'zh' | 'en' {
 
 function fieldSpecs(zh: boolean): FieldSpec[] {
   const copy = COPY[zh ? 'zh' : 'en'];
-  const prefix = 'worlds.download-watch.';
+  const prefix = 'worlds.completion-watch.';
   return [
     { key: 'stableMs', path: `${prefix}stableMs`, label: copy.stable, hint: copy.stableHint, unit: 'ms', min: 100, max: 600_000 },
     { key: 'scanIntervalMs', path: `${prefix}scanIntervalMs`, label: copy.scan, hint: copy.scanHint, unit: 'ms', min: 200, max: 600_000 },
@@ -356,7 +356,7 @@ async function mount(ctx: WebUiPanelContext): Promise<void> {
     }
     saveButton.disabled = true;
     try {
-      const receipt = await ctx.setConfig('download-watch', values);
+      const receipt = await ctx.setConfig('completion-watch', values);
       if (ctx.signal.aborted) return;
       saveNote.textContent = receipt ? `${copy.saved} ${receipt}` : copy.saved;
       saveNote.classList.remove('bad');

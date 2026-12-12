@@ -1,5 +1,5 @@
-/**
- * 下载完成守望 World。
+﻿/**
+ * 完成提醒 World。
  *
  * 两件事：
  * 1. 盯住几个目录，文件落盘稳定（或临时文件改名）后，立刻 flush 一条 download.completed；
@@ -19,7 +19,7 @@ import type { ConfigGroup, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cor
 import type { Language } from 'cortico/core/language.ts';
 import type { WorldDefinition, WorldDescribe } from 'cortico/world.ts';
 
-const ID = 'download-watch';
+const ID = 'completion-watch';
 const EVENT_SOURCE = ID;
 
 /** 临时文件后缀；带这些后缀的文件不判完成。 */
@@ -43,7 +43,7 @@ const HTTP_BODY_LIMIT = 64 * 1024;
 /** WebUI 最近事件表保留多少条。 */
 const RECENT_EVENT_LIMIT = 50;
 
-export interface DownloadWatchOptions {
+export interface CompletionWatchOptions {
   /** 完成判定的稳定时长，默认 2000ms。 */
   stableMs?: number;
   /** 全量扫描间隔，默认 2000ms。 */
@@ -63,7 +63,7 @@ export interface DownloadWatchOptions {
   /** 进程轮询间隔，默认 2000ms。 */
   processPollMs?: number;
   /** 测试用：活配置段；正式装配由 WorldContext 注入，热改立即生效。 */
-  cfg?: DownloadWatchConfig;
+  cfg?: CompletionWatchConfig;
   /** 测试用：初始监视目录。 */
   defaultDirs?: string[];
   /** 测试用：是否启动 HTTP 上报口，默认 true。 */
@@ -74,8 +74,8 @@ export interface DownloadWatchOptions {
   log?: (level: 'warn' | 'info', message: string, error?: unknown) => void;
 }
 
-/** `worlds.download-watch` 配置段；数值键都可热改。 */
-export interface DownloadWatchConfig {
+/** `worlds.completion-watch` 配置段；数值键都可热改。 */
+export interface CompletionWatchConfig {
   enabled: boolean;
   /** 完成判定的稳定时长，默认 2000ms。 */
   stableMs?: number;
@@ -112,7 +112,7 @@ const DOWNLOAD_WATCH_LIMITS: Readonly<Record<string, readonly [number, number]>>
  * 老配置段（只有 enabled）补上默认值，并把手改坏的数值夹回 schema 范围。
  * 补在活对象上，框架配置页读到的才是默认值而不是 0；下一次保存会顺带落盘。
  */
-function applyConfigDefaults(cfg: DownloadWatchConfig): void {
+function applyConfigDefaults(cfg: CompletionWatchConfig): void {
   const target = cfg as unknown as Record<string, unknown>;
   for (const [key, fallback] of Object.entries(DOWNLOAD_WATCH_DEFAULTS)) {
     if (key === 'enabled') continue;
@@ -128,14 +128,14 @@ function applyConfigDefaults(cfg: DownloadWatchConfig): void {
 }
 
 /** 配置声明与 defaults() 的键一一对应；标题和说明按请求语言给。 */
-export function downloadWatchConfigGroup(language: Language = 'zh'): ConfigGroup {
+export function CompletionWatchConfigGroup(language: Language = 'zh'): ConfigGroup {
   const zh = language === 'zh' || language === 'zh-Hant';
   return {
     id: ID,
     owner: `world:${ID}`,
     schema: {
       type: 'object',
-      title: zh ? '下载完成守望' : 'Download Watch',
+      title: zh ? '完成提醒' : 'Completion Watch',
       description: zh
         ? '判定完成和卡住的时间参数。保存后立即生效，不需要重启。'
         : 'Timing for completion and stall detection. Changes apply immediately.',
@@ -255,7 +255,7 @@ interface ProcessPayload {
 }
 
 /** 最近事件表的一行；给 WebUI 的 status/recentEvents 用。 */
-export interface DownloadWatchRecentEvent {
+export interface CompletionWatchRecentEvent {
   /** 带时区偏移的 ISO 时间。 */
   at: string;
   kind: 'completed' | 'stalled' | 'process';
@@ -266,22 +266,22 @@ export interface DownloadWatchRecentEvent {
   exitCode?: number | null;
 }
 
-export interface DownloadWatchWatching {
+export interface CompletionWatchWatching {
   pid: number;
   label: string;
   since: string;
 }
 
-export interface DownloadWatchStatus {
+export interface CompletionWatchStatus {
   dirs: string[];
   trackedFiles: number;
-  recentEvents: DownloadWatchRecentEvent[];
-  watching: DownloadWatchWatching[];
+  recentEvents: CompletionWatchRecentEvent[];
+  watching: CompletionWatchWatching[];
   lastEventAt: string | null;
   started: boolean;
 }
 
-export interface DownloadWatchSettings {
+export interface CompletionWatchSettings {
   stableMs: number;
   scanIntervalMs: number;
   batchWindowMs: number;
@@ -291,7 +291,7 @@ export interface DownloadWatchSettings {
 
 interface RecentEvent {
   at: number;
-  kind: DownloadWatchRecentEvent['kind'];
+  kind: CompletionWatchRecentEvent['kind'];
   name: string;
   path?: string;
   size?: number;
@@ -625,15 +625,15 @@ const describe: WorldDescribe = {
 // World
 // ---------------------------------------------------------------------------
 
-export class DownloadWatchWorld implements World {
+export class CompletionWatchWorld implements World {
   readonly id = ID;
 
   private readonly timezone: string;
   private readonly dataDir: string;
-  /** `worlds.download-watch` 的活引用：数值参数每次现读，热改立即生效。 */
-  private readonly cfg: DownloadWatchConfig;
+  /** `worlds.completion-watch` 的活引用：数值参数每次现读，热改立即生效。 */
+  private readonly cfg: CompletionWatchConfig;
   /** 测试/嵌入用的显式覆盖；比活配置优先，保证老用例的取值不变。 */
-  private readonly overrides: DownloadWatchOptions;
+  private readonly overrides: CompletionWatchOptions;
   private readonly depth: number;
   private readonly pathRateLimitMs: number;
   private readonly maxTextChars: number;
@@ -641,7 +641,7 @@ export class DownloadWatchWorld implements World {
   private readonly defaultDirs: string[];
   private readonly httpEnabled: boolean;
   private readonly fsWatchEnabled: boolean;
-  private readonly debugLog: DownloadWatchOptions['log'];
+  private readonly debugLog: CompletionWatchOptions['log'];
 
   private host: WorldHost | null = null;
   private dirs: string[] = [];
@@ -677,7 +677,7 @@ export class DownloadWatchWorld implements World {
   private started = false;
   private stopping = false;
 
-  constructor(timezone: string, dataDir: string, options: DownloadWatchOptions = {}) {
+  constructor(timezone: string, dataDir: string, options: CompletionWatchOptions = {}) {
     this.timezone = timezone || 'Asia/Shanghai';
     this.dataDir = dataDir;
     this.cfg = options.cfg ?? { enabled: false };
@@ -920,7 +920,7 @@ export class DownloadWatchWorld implements World {
   webUi(language: Language = 'zh'): WorldWebUiDecl {
     const zh = language === 'zh' || language === 'zh-Hant';
     return {
-      label: zh ? '下载完成守望' : 'Download Watch',
+      label: zh ? '完成提醒' : 'Completion Watch',
       panels: [{
         id: 'settings',
         title: zh ? '设置' : 'Settings',
@@ -928,7 +928,7 @@ export class DownloadWatchWorld implements World {
           ? '查看守望状态、调整判定参数、增删监视目录。'
           : 'Watch status, tuning, and monitored folders.',
       }],
-      config: [downloadWatchConfigGroup(language)],
+      config: [CompletionWatchConfigGroup(language)],
       invoke: async (panel, method, args) => {
         if (panel !== 'settings') {
           throw new Error(zh ? `未知面板：${panel}` : `Unknown panel: ${panel}`);
@@ -951,7 +951,7 @@ export class DownloadWatchWorld implements World {
     };
   }
 
-  private webUiSettings(): DownloadWatchSettings {
+  private webUiSettings(): CompletionWatchSettings {
     return {
       stableMs: this.stableMs,
       scanIntervalMs: this.scanIntervalMs,
@@ -961,7 +961,7 @@ export class DownloadWatchWorld implements World {
     };
   }
 
-  private webUiStatus(): DownloadWatchStatus {
+  private webUiStatus(): CompletionWatchStatus {
     return {
       dirs: [...this.dirs],
       trackedFiles: this.entries.size,
@@ -1903,7 +1903,7 @@ export class DownloadWatchWorld implements World {
   // ---- 事件、设置、持久化 -------------------------------------------------
 
   /** 送出去的事件按新到旧留档，给 WebUI 的最近事件表。 */
-  private recentViews(limit?: number): DownloadWatchRecentEvent[] {
+  private recentViews(limit?: number): CompletionWatchRecentEvent[] {
     let count = RECENT_EVENT_LIMIT;
     if (typeof limit === 'number' && Number.isFinite(limit)) {
       count = Math.min(RECENT_EVENT_LIMIT, Math.max(1, Math.trunc(limit)));
@@ -2090,12 +2090,12 @@ export class DownloadWatchWorld implements World {
 // 定义
 // ---------------------------------------------------------------------------
 
-const definition: WorldDefinition<DownloadWatchConfig> = {
+const definition: WorldDefinition<CompletionWatchConfig> = {
   id: ID,
-  get label() { return '下载完成守望'; },
+  get label() { return '完成提醒'; },
   defaults: () => ({ ...DOWNLOAD_WATCH_DEFAULTS }),
-  // ctx.cfg 是 worlds.download-watch 的活引用：WebUI 改完下一拍就按新值跑。
-  create: (ctx) => new DownloadWatchWorld(
+  // ctx.cfg 是 worlds.completion-watch 的活引用：WebUI 改完下一拍就按新值跑。
+  create: (ctx) => new CompletionWatchWorld(
     ctx.timezone,
     join(ctx.dataDir || ctx.botDir || ctx.repoRoot, ID),
     { cfg: ctx.cfg },
