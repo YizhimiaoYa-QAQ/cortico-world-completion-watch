@@ -34,6 +34,7 @@
     "index.ts",
     "describe.json",
     "icon.svg",
+    "selftest.ts",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"

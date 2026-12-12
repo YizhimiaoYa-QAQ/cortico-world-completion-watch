@@ -26,6 +26,9 @@ const TEMP_SUFFIXES = [
   '.crdownload', '.part', '.partial', '.download', '.opdownload', '.tmp', '.!qb', '.aria2',
 ] as const;
 
+/** 除了 . 开头的目录，再跳过 Windows 常见的隐藏/系统目录。 */
+const SKIP_DIRS = new Set(['node_modules', '.git', '$recycle.bin', 'system volume information']);
+
 const DEFAULT_STABLE_MS = 2_000;
 const DEFAULT_SCAN_INTERVAL_MS = 2_000;
 const DEFAULT_STALL_MS = 5 * 60_000;
@@ -100,6 +103,7 @@ interface DeliveredRecord {
 }
 
 interface StalledFile {
+  key: string;
   path: string;
   name: string;
   size: number;
@@ -109,7 +113,15 @@ interface StalledFile {
 interface ProcessResult {
   exitCode: number | null;
   alreadyExited: boolean;
+  /** false = 助手本身失败（权限/取不到句柄），不能据此断定进程已退出。 */
+  usable: boolean;
   detail?: string;
+}
+
+interface ProcessPayload {
+  text: string;
+  meta: Record<string, unknown>;
+  alreadyExited: boolean;
 }
 
 interface TrackedProcess {
@@ -121,7 +133,12 @@ interface TrackedProcess {
   targetName?: string;
   helper: ChildProcess | null;
   helperPath?: string;
+  helperDetail?: string;
   result: ProcessResult | null;
+  /** 推送失败后保留的事件内容，下一拍重试。 */
+  pending?: ProcessPayload;
+  nextRetryAt: number;
+  sending: boolean;
   missingAt: number | null;
   done: boolean;
   resolving: boolean;
@@ -448,8 +465,11 @@ export class DownloadWatchWorld implements World {
   private entries = new Map<string, TrackedFile>();
   private delivered: DeliveredRecord[] = [];
   private readonly deliveredKeys = new Set<string>();
+  private readonly delivering = new Set<string>();
+  private readonly deliveringPaths = new Set<string>();
   private readonly lastReportAt = new Map<string, number>();
   private readonly stalledKeys = new Set<string>();
+  private readonly stalledInFlight = new Set<string>();
   private readonly vanishedTemps = new Map<string, number>();
   private readonly scanWarned = new Set<string>();
   private pendingCompletions: Completion[] = [];
@@ -462,9 +482,11 @@ export class DownloadWatchWorld implements World {
   private server: Server | null = null;
   private token = '';
   private processes = new Map<number, TrackedProcess>();
+  private ticking = false;
   private helpers = new Set<ChildProcess>();
   private readonly helperFiles = new Set<string>();
   private saveChain: Promise<void> = Promise.resolve();
+  private lifecycle: Promise<void> = Promise.resolve();
   private started = false;
   private stopping = false;
 
@@ -488,7 +510,22 @@ export class DownloadWatchWorld implements World {
 
   // ---- 生命周期 -----------------------------------------------------------
 
-  async start(host: WorldHost): Promise<void> {
+  /** start/stop 串行执行：stop 可以安全地和 start 并发调用，不会留下半启动的资源。 */
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.lifecycle.then(operation, operation);
+    this.lifecycle = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  start(host: WorldHost): Promise<void> {
+    return this.enqueue(() => this.startNow(host));
+  }
+
+  stop(): Promise<void> {
+    return this.enqueue(() => this.stopNow());
+  }
+
+  private async startNow(host: WorldHost): Promise<void> {
     if (this.started) return;
     this.host = host;
     this.stopping = false;
@@ -498,26 +535,35 @@ export class DownloadWatchWorld implements World {
       await this.loadSettings();
       await this.loadDelivered();
       if (this.httpEnabled) await this.startHttp();
+      // 先建基线、再挂 fs.watch：避免基线扫描期间 watch 触发的第二拍把旧文件标成新文件。
+      this.scanning = this.scanAll(true, [...this.dirs]);
+      try {
+        await this.scanning;
+      } finally {
+        this.scanning = undefined;
+      }
       for (const dir of this.dirs) this.addWatcher(dir);
-      // 第一次扫描只建立基线，不把监视目录里原本就有的文件当成新下载。
-      await this.scanAll(true, this.dirs);
       this.scanTimer = setInterval(() => { this.requestScan(); }, this.scanIntervalMs);
       this.scanTimer.unref?.();
       this.processTimer = setInterval(() => { void this.tickProcesses(); }, this.processPollMs);
       this.processTimer.unref?.();
     } catch (error) {
       host.log.warn('下载守望启动失败，正在清理', error);
-      await this.stop();
+      await this.stopNow();
       throw error;
     }
   }
 
-  async stop(): Promise<void> {
-    if (!this.started) return;
+  private async stopNow(): Promise<void> {
+    const hasResources = this.started || this.server !== null || this.watchers.size > 0
+      || this.scanTimer !== undefined || this.processTimer !== undefined
+      || this.helpers.size > 0 || this.processes.size > 0;
+    if (!hasResources) return;
     this.stopping = true;
     this.started = false;
     if (this.scanTimer) clearInterval(this.scanTimer);
     if (this.processTimer) clearInterval(this.processTimer);
+    this.ticking = false;
     if (this.scanDebounce) clearTimeout(this.scanDebounce);
     if (this.batchTimer) clearTimeout(this.batchTimer);
     this.scanTimer = undefined;
@@ -551,6 +597,8 @@ export class DownloadWatchWorld implements World {
     const server = this.server;
     this.server = null;
     if (server) {
+      try { server.closeAllConnections?.(); } catch { /* 旧版本 Node 没有 */ }
+      try { server.closeIdleConnections?.(); } catch { /* 旧版本 Node 没有 */ }
       await new Promise<void>((resolveClose) => {
         try { server.close(() => resolveClose()); } catch { resolveClose(); }
         // 兜底：极少数情况下 close 回调等不到。
@@ -569,9 +617,12 @@ export class DownloadWatchWorld implements World {
     this.pendingCompletions = [];
     this.vanishedTemps.clear();
     this.stalledKeys.clear();
+    this.stalledInFlight.clear();
     this.scanWarned.clear();
     this.lastReportAt.clear();
     this.deliveredKeys.clear();
+    this.delivering.clear();
+    this.deliveringPaths.clear();
     this.delivered = [];
     this.host = null;
     this.stopping = false;
@@ -648,7 +699,8 @@ export class DownloadWatchWorld implements World {
       this.watchers.delete(normalizePath(full));
     }
     for (const file of [...this.entries.keys()]) {
-      if (within(full, file)) this.entries.delete(file);
+      // 如果还有别的监视目录覆盖它（父目录/子目录嵌套），不要删条目，避免下一拍被当成新文件。
+      if (within(full, file) && !this.dirs.some((dir) => within(dir, file))) this.entries.delete(file);
     }
     await this.saveSettings();
     return `已移除监视目录：${full}。立即生效。`;
@@ -677,49 +729,58 @@ export class DownloadWatchWorld implements World {
     if (!Number.isInteger(pid) || pid <= 0) return 'pid 必须是正整数。';
     const label = typeof args.label === 'string' && args.label.trim()
       ? args.label.trim().slice(0, 120)
-      : `PID ${pid}`;
+      : '';
     const matchName = typeof args.matchName === 'string' && args.matchName.trim()
       ? args.matchName.trim().slice(0, 120)
       : undefined;
 
     const existing = this.processes.get(pid);
     if (existing) {
-      return `PID ${pid} 已经在监视中（${existing.label}），退出时会通知。`;
+      return `PID ${pid} 已经在监视中（${existing.label || existing.targetName || `PID ${pid}`}），退出时会通知。`;
     }
 
     if (!isProcessAlive(pid)) {
       const record: TrackedProcess = {
         pid, targetPid: pid, label, matchName, startedAt: Date.now(),
-        helper: null, result: { exitCode: null, alreadyExited: true, detail: '登记时进程已不存在' },
-        missingAt: null, done: false, resolving: false, resolved: false, nextResolveAt: 0,
+        helper: null, result: { exitCode: null, alreadyExited: true, usable: true, detail: '登记时进程已不存在' },
+        nextRetryAt: 0, missingAt: null, done: false, resolving: false, resolved: false, nextResolveAt: 0,
+        sending: false,
       };
+      this.processes.set(pid, record);
       await this.finishProcess(record, true);
-      return `PID ${pid}（${label}）在登记前就已经退出，已立即推送 process.exited；退出码未知。`;
+      return `PID ${pid}${label ? `（${label}）` : ''} 在登记前就已经退出，已登记并会立即推送 process.exited；退出码未知。`;
     }
 
     const record: TrackedProcess = {
       pid, targetPid: pid, label, matchName, startedAt: Date.now(),
-      helper: null, result: null, missingAt: null, done: false,
-      resolving: false, resolved: false, nextResolveAt: 0,
+      helper: null, result: null, nextRetryAt: 0, missingAt: null, done: false,
+      resolving: false, resolved: false, nextResolveAt: 0, sending: false,
     };
     this.processes.set(pid, record);
     record.helper = this.spawnExitHelper(record);
     if (matchName) {
       void this.resolveDescendant(record);
-      return `已登记监视 PID ${pid}（${label}），会尝试改盯名为 ${matchName} 的子进程；退出后立即推送 process.exited。`;
+      return `已登记监视 PID ${pid}${label ? `（${label}）` : ''}，会尝试改盯名为 ${matchName} 的子进程；退出后立即推送 process.exited。`;
     }
-    return `已登记监视 PID ${pid}（${label}）。退出后立即推送 process.exited。`;
+    return `已登记监视 PID ${pid}${label ? `（${label}）` : ''}。退出后立即推送 process.exited。`;
   }
 
   private async toolProcessStatus(): Promise<string> {
     if (!this.processes.size) return '当前没有在监视的进程。';
     const now = Date.now();
     const lines = [...this.processes.values()].map((record) => {
+      const display = record.label || record.targetName || `PID ${record.pid}`;
       const target = record.targetPid === record.pid
         ? `PID ${record.pid}`
         : `PID ${record.pid} 的子进程 ${record.targetName ?? record.targetPid}（PID ${record.targetPid}）`;
-      const suffix = record.matchName && !record.resolved ? `，正在按名字 ${record.matchName} 找子进程` : '';
-      return `- ${record.label}：${target}，已等待 ${formatDuration(now - record.startedAt)}${suffix}`;
+      const suffix = record.pending
+        ? '，已退出，等待推送重试'
+        : record.helperDetail
+          ? `，退出码助手不可用（${record.helperDetail.slice(0, 60)}），仍在轮询存活`
+          : record.matchName && !record.resolved
+            ? `，正在按名字 ${record.matchName} 找子进程`
+            : '';
+      return `- ${display}：${target}，已等待 ${formatDuration(now - record.startedAt)}${suffix}`;
     });
     return [`当前监视 ${this.processes.size} 个进程：`, ...lines].join('\n');
   }
@@ -728,11 +789,19 @@ export class DownloadWatchWorld implements World {
 
   private requestScan(): void {
     if (!this.started || this.stopping) return;
+    // watch 可能因为目录被删/权限变化而掉线；每拍顺手补挂，扫描才是兜底。
+    for (const dir of this.dirs) {
+      const key = normalizePath(dir);
+      if (this.watchers.has(key)) continue;
+      try {
+        if (statSync(dir, { throwIfNoEntry: false })?.isDirectory()) this.addWatcher(dir);
+      } catch { /* 不可访问就交给扫描兜底 */ }
+    }
     if (this.scanning) {
       this.scanQueued = true;
       return;
     }
-    this.scanning = this.scanAll(false, this.dirs)
+    this.scanning = this.scanAll(false, [...this.dirs])
       .catch((error) => this.warn('目录扫描失败', error))
       .finally(() => {
         this.scanning = undefined;
@@ -778,7 +847,8 @@ export class DownloadWatchWorld implements World {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         if (depth >= this.depth) continue;
-        if (entry.name === 'node_modules' || entry.name === '.git' || entry.name.startsWith('.')) continue;
+        const lower = entry.name.toLowerCase();
+        if (entry.name.startsWith('.') || SKIP_DIRS.has(lower)) continue;
         await this.walk(full, depth + 1, out);
         continue;
       }
@@ -796,9 +866,10 @@ export class DownloadWatchWorld implements World {
   private applyScan(files: FileInfo[], roots: readonly string[], now: number, baseline: boolean): void {
     const inRoots = (file: string) => roots.some((root) => within(root, file));
 
-    // 保留不在本次扫描范围内的条目（添加目录时只扫新目录）。
+    // 保留不在本次扫描范围内的条目（添加目录时只扫新目录），并丢掉已经从配置里移除的目录。
     const next = new Map<string, TrackedFile>();
     for (const [path, entry] of this.entries) {
+      if (!this.dirs.some((dir) => within(dir, path))) continue;
       if (!inRoots(path)) next.set(path, entry);
     }
 
@@ -862,11 +933,11 @@ export class DownloadWatchWorld implements World {
       if (entry.temp) {
         if (!entry.baseline && now - entry.lastChange >= this.stallMs) {
           const key = `${normalizePath(entry.path)}|${entry.size}|${Math.round(entry.mtimeMs)}`;
-          if (!this.stalledKeys.has(key)) {
-            this.stalledKeys.add(key);
+          if (!this.stalledKeys.has(key) && !this.stalledInFlight.has(key)) {
             stalled.push({
+              key,
               path: entry.path,
-              name: entry.path.slice(entry.path.lastIndexOf(sep) + 1),
+              name: basename(entry.path),
               size: entry.size,
               stuckMs: now - entry.lastChange,
             });
@@ -926,17 +997,15 @@ export class DownloadWatchWorld implements World {
     const batch = this.pendingCompletions;
     this.pendingCompletions = [];
     if (!batch.length) return;
-    const now = Date.now();
-    const accepted: Completion[] = [];
+    const reserved: Array<{ completion: Completion; key: string }> = [];
     for (const completion of batch) {
-      if (this.isDelivered(completion)) continue;
-      const pathKey = normalizePath(completion.path);
-      const last = this.lastReportAt.get(pathKey);
-      if (last !== undefined && now - last < this.pathRateLimitMs) continue;
-      accepted.push(completion);
+      // 检查和占位是同步的：扫描 flush 与 HTTP 上报并发时只有一个能拿到 key。
+      const key = this.tryReserve(completion);
+      if (key) reserved.push({ completion, key });
     }
-    if (!accepted.length) return;
-    accepted.sort((a, b) => b.finishedAt - a.finishedAt);
+    if (!reserved.length) return;
+    reserved.sort((a, b) => b.completion.finishedAt - a.completion.finishedAt);
+    const accepted = reserved.map((item) => item.completion);
     const text = this.completedText(accepted);
     const delivered = await this.pushEvent('download.completed', text, {
       files: accepted.map((completion) => ({
@@ -948,10 +1017,12 @@ export class DownloadWatchWorld implements World {
       })),
       count: accepted.length,
     }, 'download');
-    if (!delivered) return;
-    for (const completion of accepted) {
-      this.markDelivered(completion);
-      this.markReported(completion.path);
+    if (!delivered) {
+      for (const item of reserved) this.releaseReservation(item.completion, item.key);
+      return;
+    }
+    for (const item of reserved) {
+      this.commitReservation(item.completion, item.key);
     }
     this.saveDeliveredSoon();
   }
@@ -981,12 +1052,35 @@ export class DownloadWatchWorld implements World {
     return clampText(text, this.maxTextChars);
   }
 
-  private isDelivered(completion: Completion): boolean {
-    return this.deliveredKeys.has(this.deliveryKey(completion.path, completion.size, completion.mtimeMs));
-  }
-
   private deliveryKey(path: string, size: number, mtimeMs: number): string {
     return `${normalizePath(path)}|${size}|${Math.round(mtimeMs)}`;
+  }
+
+  /**
+   * 同步占住一条完成事件。已投递、正在投递或 30 秒内同路径报过，都返回 null。
+   * 成功占位后必须调用 markDelivered 或把 key 从 delivering 里删掉。
+   */
+  private tryReserve(completion: Completion): string | null {
+    const key = this.deliveryKey(completion.path, completion.size, completion.mtimeMs);
+    if (this.deliveredKeys.has(key) || this.delivering.has(key)) return null;
+    const pathKey = normalizePath(completion.path);
+    if (this.deliveringPaths.has(pathKey)) return null;
+    const last = this.lastReportAt.get(pathKey);
+    if (last !== undefined && Date.now() - last < this.pathRateLimitMs) return null;
+    this.delivering.add(key);
+    this.deliveringPaths.add(pathKey);
+    return key;
+  }
+
+  private releaseReservation(completion: Completion, key: string): void {
+    this.delivering.delete(key);
+    this.deliveringPaths.delete(normalizePath(completion.path));
+  }
+
+  private commitReservation(completion: Completion, key: string): void {
+    this.markDelivered(completion);
+    this.markReported(completion.path);
+    this.releaseReservation(completion, key);
   }
 
   private markDelivered(completion: Completion): void {
@@ -1014,6 +1108,7 @@ export class DownloadWatchWorld implements World {
 
   private async pushStalled(files: readonly StalledFile[]): Promise<void> {
     if (!files.length) return;
+    for (const file of files) this.stalledInFlight.add(file.key);
     const shown = files.slice(0, 20);
     const lines = shown.map((file, index) => `${index + 1}. ${file.name}（${file.path}），已下 ${formatSize(file.size)}，卡住 ${formatDuration(file.stuckMs)}`);
     const tail = files.length > shown.length ? `……等 ${files.length} 个` : '';
@@ -1023,10 +1118,15 @@ export class DownloadWatchWorld implements World {
       ...(tail ? [tail] : []),
       '如果这是你启动的下载，请检查网络或下载器，不要继续干等。',
     ].join('\n');
-    await this.pushEvent('download.stalled', clampText(text, this.maxTextChars), {
+    const delivered = await this.pushEvent('download.stalled', clampText(text, this.maxTextChars), {
       files: files.map((file) => ({ path: file.path, size: file.size, stuckMs: file.stuckMs })),
       count: files.length,
     }, 'download');
+    for (const file of files) {
+      this.stalledInFlight.delete(file.key);
+      // 只有真送出去才记完成；失败就留着，下一拍扫描再试。
+      if (delivered) this.stalledKeys.add(file.key);
+    }
   }
 
   // ---- HTTP 上报口子 ------------------------------------------------------
@@ -1040,6 +1140,7 @@ export class DownloadWatchWorld implements World {
     const server = createServer((req, res) => { void this.handleHttp(req, res); });
     server.requestTimeout = 5_000;
     server.headersTimeout = 5_000;
+    server.on('error', (error) => this.warn('HTTP 上报服务出错', error));
     this.server = server;
     await new Promise<void>((resolveListen, reject) => {
       server.once('error', reject);
@@ -1066,14 +1167,14 @@ export class DownloadWatchWorld implements World {
     try {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       if (req.method !== 'POST' || url.pathname !== '/v1/report') {
-        reply(404, { error: 'not found' });
+        reply(404, { error: '未找到' });
         return;
       }
       const auth = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
       const expected = Buffer.from(`Bearer ${this.token}`);
       const received = Buffer.from(auth);
       if (!this.token || received.length !== expected.length || !timingSafeEqual(received, expected)) {
-        reply(401, { error: 'unauthorized' });
+        reply(401, { error: '未授权' });
         return;
       }
 
@@ -1082,21 +1183,21 @@ export class DownloadWatchWorld implements World {
       for await (const chunk of req) {
         body += chunk;
         if (Buffer.byteLength(body, 'utf8') > HTTP_BODY_LIMIT) {
-          reply(413, { error: 'body too large' });
+          reply(413, { error: '请求体超过 64 KB 上限' });
           req.destroy();
           return;
         }
       }
       let parsed: unknown;
       try { parsed = JSON.parse(body); }
-      catch { reply(400, { error: 'invalid json' }); return; }
+      catch { reply(400, { error: 'JSON 格式无效' }); return; }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        reply(400, { error: 'invalid body' });
+        reply(400, { error: '请求体必须是 JSON 对象' });
         return;
       }
       const input = parsed as Record<string, unknown>;
       if (typeof input.path !== 'string' || !input.path.trim() || input.path.length > 4_096 || !isAbsolute(input.path)) {
-        reply(400, { error: 'path must be an absolute file path' });
+        reply(400, { error: 'path 必须是绝对文件路径' });
         return;
       }
       const path = resolve(input.path.trim());
@@ -1104,11 +1205,11 @@ export class DownloadWatchWorld implements World {
       try {
         info = await stat(path);
       } catch {
-        reply(400, { error: 'file not found' });
+        reply(400, { error: '文件不存在' });
         return;
       }
       if (!info.isFile()) {
-        reply(400, { error: 'not a file' });
+        reply(400, { error: 'path 不是文件' });
         return;
       }
       const size = typeof input.size === 'number' && Number.isFinite(input.size) && input.size >= 0
@@ -1121,7 +1222,7 @@ export class DownloadWatchWorld implements World {
         const parsedTime = Date.parse(input.startedAt);
         if (Number.isFinite(parsedTime)) startedAt = parsedTime;
       }
-      if (startedAt > Date.now()) startedAt = Date.now();
+      if (startedAt > Date.now() || startedAt <= 0) startedAt = Date.now();
       const source = typeof input.source === 'string' && input.source.trim()
         ? input.source.trim().slice(0, 200)
         : undefined;
@@ -1135,14 +1236,9 @@ export class DownloadWatchWorld implements World {
         finishedAt: Date.now(),
         source,
       };
-      if (this.isDelivered(completion)) {
+      const key = this.tryReserve(completion);
+      if (!key) {
         reply(202, { accepted: true, duplicate: true });
-        return;
-      }
-      const pathKey = normalizePath(path);
-      const last = this.lastReportAt.get(pathKey);
-      if (last !== undefined && Date.now() - last < this.pathRateLimitMs) {
-        reply(202, { accepted: true, duplicate: true, reason: 'path rate limited' });
         return;
       }
       const text = this.completedText([completion]);
@@ -1156,47 +1252,62 @@ export class DownloadWatchWorld implements World {
         reportedBy: 'http',
       }, 'download');
       if (!delivered) {
-        reply(503, { error: 'event delivery failed' });
+        this.releaseReservation(completion, key);
+        reply(503, { error: '事件投递失败，请稍后重试' });
         return;
       }
-      this.markDelivered(completion);
-      this.markReported(path);
+      this.commitReservation(completion, key);
       this.saveDeliveredSoon();
       reply(202, { accepted: true, delivered: true });
     } catch (error) {
       this.warn('HTTP 上报处理失败', error);
-      reply(500, { error: 'internal error' });
+      reply(500, { error: '内部错误' });
     }
   }
 
   // ---- 进程监视 -----------------------------------------------------------
 
   private async tickProcesses(): Promise<void> {
-    if (!this.started || this.stopping) return;
-    const now = Date.now();
-    for (const record of [...this.processes.values()]) {
-      if (record.done) continue;
-      if (record.matchName && !record.resolved && !record.resolving && now >= record.nextResolveAt && isProcessAlive(record.pid)) {
-        void this.resolveDescendant(record);
-      }
-      if (record.result) {
-        // 壳进程先退出、但还没找到子进程时，先别急着报壳的退出；等按名字找完或宽限期结束。
-        const waitingForChild = record.matchName && !record.resolved && now - record.startedAt < 10_000;
-        if (!waitingForChild) {
-          await this.finishProcess(record, false);
+    if (!this.started || this.stopping || this.ticking) return;
+    this.ticking = true;
+    try {
+      const now = Date.now();
+      for (const record of [...this.processes.values()]) {
+        if (record.done || record.sending) continue;
+        if (record.pending) {
+          if (now >= record.nextRetryAt) await this.finishProcess(record, record.pending.alreadyExited);
           continue;
         }
+        if (record.matchName && !record.resolved && !record.resolving && now >= record.nextResolveAt && isProcessAlive(record.pid)) {
+          void this.resolveDescendant(record);
+        }
+        if (record.result) {
+          if (!record.result.usable) {
+            // 助手自己失败了（例如没权限打开句柄），不能当成进程已退出；继续轮询存活。
+            record.helperDetail = record.result.detail;
+            record.result = null;
+          } else {
+            // 壳进程先退出、但还没找到子进程时，先别急着报壳的退出；等按名字找完或宽限期结束。
+            const waitingForChild = record.matchName && !record.resolved && now - record.startedAt < 10_000;
+            if (!waitingForChild) {
+              await this.finishProcess(record, false);
+              continue;
+            }
+          }
+        }
+        if (isProcessAlive(record.targetPid)) {
+          record.missingAt = null;
+          continue;
+        }
+        if (record.missingAt === null) record.missingAt = now;
+        // 有 matchName 且还没找到子进程时多等一会儿，避免壳先退出导致漏掉真正干活的进程。
+        const grace = record.matchName && !record.resolved ? 10_000 : 1_500;
+        if (now - record.missingAt >= grace) {
+          await this.finishProcess(record, false);
+        }
       }
-      if (isProcessAlive(record.targetPid)) {
-        record.missingAt = null;
-        continue;
-      }
-      if (record.missingAt === null) record.missingAt = now;
-      // 有 matchName 且还没找到子进程时多等一会儿，避免壳先退出导致漏掉真正干活的进程。
-      const grace = record.matchName && !record.resolved ? 10_000 : 1_500;
-      if (now - record.missingAt >= grace) {
-        await this.finishProcess(record, false);
-      }
+    } finally {
+      this.ticking = false;
     }
   }
 
@@ -1243,21 +1354,23 @@ export class DownloadWatchWorld implements World {
   }
 
   private spawnExitHelper(record: TrackedProcess): ChildProcess | null {
-    if (!WIN) return null;
+    if (!WIN || record.done || record.pending || this.stopping || !this.started) return null;
     const pid = record.targetPid;
     const outFile = this.helperOutputPath(`exit-${pid}`);
     const script = [
       "$ErrorActionPreference='SilentlyContinue'",
       `$id=${pid}`,
-      "$out='UNKNOWN'",
+      "$name=''",
+      "$out='ERROR:没有拿到进程句柄'",
       "try {",
       "  $p=[System.Diagnostics.Process]::GetProcessById($id)",
-      "  if ($p.HasExited) { $out='ALREADY' }",
+      "  try { $name=[string]$p.ProcessName } catch { }",
+      "  if ($p.HasExited) { $out='NAME:' + $name + [Environment]::NewLine + 'ALREADY' }",
       "  else {",
       "    try { $p.EnableRaisingEvents = $true } catch { }",
       "    $p.WaitForExit()",
       "    try { $c=$p.ExitCode } catch { $c=$null }",
-      "    if ($null -eq $c) { $out='UNKNOWN' } else { $out='EXIT:' + $c }",
+      "    if ($null -eq $c) { $out='NAME:' + $name + [Environment]::NewLine + 'UNKNOWN' } else { $out='NAME:' + $name + [Environment]::NewLine + 'EXIT:' + $c }",
       "  }",
       "} catch { $out='ERROR:' + $_.Exception.Message }",
       "$utf8 = New-Object System.Text.UTF8Encoding($false)",
@@ -1265,15 +1378,21 @@ export class DownloadWatchWorld implements World {
     ].join('\n');
     let helper: ChildProcess | null = null;
     helper = this.spawnPowerShellFile(script, outFile, (text) => {
-      if (record.done || this.stopping || record.helper !== helper) return;
+      if (record.done || record.pending || this.stopping || record.helper !== helper) return;
+      const nameMatch = text.match(/NAME:(.*)/);
+      const name = nameMatch?.[1]?.trim();
+      // 改盯子进程时保留 CIM 查到的完整名字（如 node.exe），不要被 ProcessName（node）覆盖。
+      if (name && (!record.resolved || record.targetPid === record.pid)) record.targetName = name;
       const exitMatch = text.match(/EXIT:(-?\d+)/);
       if (exitMatch) {
-        record.result = { exitCode: Number(exitMatch[1]), alreadyExited: false };
-      } else if (text.includes('ALREADY')) {
-        record.result = { exitCode: null, alreadyExited: true, detail: '助手启动时进程已退出' };
+        record.result = { exitCode: Number(exitMatch[1]), alreadyExited: false, usable: true };
+      } else if (/\bALREADY\b/.test(text)) {
+        record.result = { exitCode: null, alreadyExited: true, usable: true, detail: '助手启动时进程已退出' };
+      } else if (/\bUNKNOWN\b/.test(text)) {
+        record.result = { exitCode: null, alreadyExited: false, usable: true, detail: '系统没有返回退出码' };
       } else {
         const error = text.match(/ERROR:(.*)/);
-        record.result = { exitCode: null, alreadyExited: false, detail: error?.[1]?.trim().slice(0, 300) };
+        record.result = { exitCode: null, alreadyExited: false, usable: false, detail: error?.[1]?.trim().slice(0, 300) };
       }
     });
     record.helperPath = outFile;
@@ -1299,6 +1418,8 @@ export class DownloadWatchWorld implements World {
         this.helperFiles.delete(record.helperPath);
         await rm(record.helperPath, { force: true }).catch(() => undefined);
       }
+      // rm 也是 await 点：stop 可能恰好在这期间完成清理，不能再起新助手。
+      if (record.done || this.stopping || !this.started) return;
       record.result = null;
       record.targetPid = found.pid;
       record.targetName = found.name;
@@ -1348,37 +1469,67 @@ export class DownloadWatchWorld implements World {
     });
   }
 
-  private async finishProcess(record: TrackedProcess, alreadyExited: boolean): Promise<void> {
-    if (record.done || this.stopping) return;
-    record.done = true;
-    this.processes.delete(record.pid);
-    try { record.helper?.kill(); } catch { /* 已退出 */ }
-    if (record.helperPath) {
-      this.helperFiles.delete(record.helperPath);
-      await rm(record.helperPath, { force: true }).catch(() => undefined);
-    }
+  private buildProcessPayload(record: TrackedProcess, alreadyExited: boolean): ProcessPayload {
     const now = Date.now();
     const result = record.result;
     const code = result?.exitCode ?? null;
     const wasAlready = alreadyExited || Boolean(result?.alreadyExited);
-    const label = record.label || record.targetName || `PID ${record.pid}`;
-    const target = record.targetPid === record.pid
+    const name = record.targetName;
+    const label = record.label;
+    const headName = label || name;
+    const pidDetail = record.targetPid === record.pid
       ? `PID ${record.pid}`
-      : `${record.targetName ?? '子进程'}（PID ${record.targetPid}，父进程 PID ${record.pid}）`;
-    const codeText = code === null ? '退出码未知（进程在登记前已退出，或系统未返回退出码）' : `退出码 ${code}`;
+      : `PID ${record.targetPid}，父进程 PID ${record.pid}`;
+    const nameDetail = name && label && name !== label ? `，进程名 ${name}` : '';
+    const head = headName ? `进程 ${headName}（${pidDetail}${nameDetail}）` : `进程 ${pidDetail}`;
+    const codeText = code === null
+      ? (wasAlready ? '退出码未知（登记前已退出）' : '退出码未知（系统未返回）')
+      : `退出码 ${code}`;
     const text = wasAlready
-      ? `进程 ${label}（${target}）在登记前就已经退出，${codeText}。这是补偿通知（alreadyExited），不必再等。`
-      : `进程 ${label}（${target}）已退出，${codeText}，从登记到退出共 ${formatDuration(now - record.startedAt)}。`;
-    await this.pushEvent('process.exited', text, {
-      pid: record.pid,
-      targetPid: record.targetPid,
-      name: record.targetName ?? record.label,
-      label: record.label,
-      exitCode: code,
+      ? `${head}在登记前就已经退出，${codeText}。这是补偿通知（alreadyExited），不必再等。`
+      : `${head}已退出，${codeText}，从登记到退出共 ${formatDuration(now - record.startedAt)}。`;
+    const detail = result?.detail ?? record.helperDetail;
+    return {
+      text,
       alreadyExited: wasAlready,
-      elapsedMs: now - record.startedAt,
-      ...(result?.detail ? { detail: result.detail } : {}),
-    }, 'process');
+      meta: {
+        pid: record.pid,
+        targetPid: record.targetPid,
+        exitCode: code,
+        alreadyExited: wasAlready,
+        elapsedMs: now - record.startedAt,
+        ...(name ? { name } : {}),
+        ...(label ? { label } : {}),
+        ...(name && label && name !== label ? { processName: name } : {}),
+        ...(detail ? { detail } : {}),
+      },
+    };
+  }
+
+  private async finishProcess(record: TrackedProcess, alreadyExited: boolean): Promise<void> {
+    if (record.done || this.stopping || record.sending) return;
+    record.sending = true;
+    try {
+      const payload = record.pending ?? this.buildProcessPayload(record, alreadyExited);
+      const delivered = await this.pushEvent('process.exited', payload.text, payload.meta, 'process');
+      if (!delivered) {
+        // 推送失败不丢事件：保留内容，下一拍再试；进程记录继续出现在 status 里。
+        record.pending = payload;
+        record.result = null;
+        record.nextRetryAt = Date.now() + Math.max(this.processPollMs, 2_000);
+        return;
+      }
+      record.pending = undefined;
+      record.done = true;
+      if (this.processes.get(record.pid) === record) this.processes.delete(record.pid);
+      try { record.helper?.kill(); } catch { /* 已退出 */ }
+      if (record.helperPath) {
+        this.helperFiles.delete(record.helperPath);
+        await rm(record.helperPath, { force: true }).catch(() => undefined);
+      }
+    } finally {
+      record.sending = false;
+    }
   }
 
   // ---- 事件、设置、持久化 -------------------------------------------------

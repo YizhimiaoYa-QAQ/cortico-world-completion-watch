@@ -21,7 +21,9 @@
 | `download.stalled` | `flush` | 临时文件 5 分钟无变化 | 文件名、路径、已下大小、卡住多久 |
 | `process.exited` | `flush` | 登记的进程退出 | 进程名、PID、退出码、从登记到退出的时长 |
 
-同一批（约一个 2 秒扫描周期）完成多个文件时，会合并成一条事件；单条正文上限 2000 字，超出只列前 20 个，再写「等 N 个」。
+同一批（同一个约 2 秒的扫描周期，外加 300ms 的合并窗口）完成多个文件时，会合并成一条事件；单条正文上限 2000 字，超出只列前 20 个，再写「等 N 个」。
+
+所有运行文件都在 `ctx.dataDir` 下的世界子目录里：`<dataDir>\download-watch\{settings,delivered,endpoint}.json`。本机即 `G:\coopanion\data\home\companion\data\download-watch\`。
 
 ---
 
@@ -103,9 +105,9 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 {"action": "remove", "path": "D:\\Downloads"}
 ```
 
-- 修改立即生效，不用重启；`data/settings.json` 会记住。
+- 修改立即生效，不用重启；`<dataDir>\download-watch\settings.json` 会记住。
 - 默认目录：当前用户的 `Downloads`、`Desktop`、`G:\coopanion\data\tmp`（不存在的默认目录自动跳过）。
-- 每个目录只扫 3 层，跳过隐藏目录、`.git`、`node_modules`。
+- 每个目录只扫 3 层，跳过隐藏目录（`.` 开头、`$RECYCLE.BIN`、`System Volume Information`）、`.git`、`node_modules`。
 
 ### `download_watch_status`
 
@@ -135,7 +137,7 @@ Get-ChildItem Env: | Where-Object { $_.Name -like 'pnpm_config_*' } | ForEach-Ob
 World 启动时会在 `127.0.0.1` 上监听一个系统分配端口，把 `{url, token}` 写进：
 
 ```text
-<dataDir>\endpoint.json
+<dataDir>\download-watch\endpoint.json
 ```
 
 模型自己起下载时，下完直接「交作业」：
@@ -160,7 +162,7 @@ Invoke-RestMethod -Method Post -Uri $ep.url -Headers @{ Authorization = "Bearer 
 - 同一 `路径|大小|mtime` 不重复推；同一路径 30 秒内最多一条。
 - `stop()` 会关监听并删掉 `endpoint.json`。
 
-> `dataDir` 由 Core 决定：本机是 `G:\coopanion\data\home\companion\data\download-watch`。以 `endpoint.json` 实际位置为准。
+> 本机 `ctx.dataDir` 是 `G:\coopanion\data\home\companion\data`；本 World 用它的 `download-watch` 子目录，即 `G:\coopanion\data\home\companion\data\download-watch\`。以 `endpoint.json` 实际位置为准。
 
 ---
 
@@ -171,7 +173,8 @@ Invoke-RestMethod -Method Post -Uri $ep.url -Headers @{ Authorization = "Bearer 
 - **临时后缀**：`.crdownload` `.part` `.partial` `.download` `.opdownload` `.tmp` `.!qb` `.aria2`。
 - **伴生临时文件**：同目录里名字以正式文件名开头、或去掉临时后缀后同名的文件。比如 `movie.zip.crdownload` 会阻止 `movie.zip` 提前判完成。
 - **扫描**：`fs.watch(dir, {recursive:true})` 触发 + 每 2 秒全量扫描兜底；扫描只读 `size/mtime`，不读文件内容。
-- **去重**：已上报的完成项按 `路径|大小|mtime` 记入 `data/delivered.json`，重启后不重报；最多 500 条，超出丢最旧；同一路径 30 秒内最多一条。
+- **去重**：已上报的完成项按 `路径|大小|mtime` 记入 `<dataDir>\download-watch\delivered.json`，重启后不重报；最多 500 条，超出丢最旧；同一路径 30 秒内最多一条。扫描和 HTTP 上报并发时用同步占位保证只推一次。
+- **重试**：`download.stalled` / `process.exited` 推送失败不会直接丢，下一拍再试；`delivered.json` 只在推送成功后落账。
 - **启动基线**：启动时已经在监视目录里的旧文件只建基线、不补报，避免刷屏；启动后新出现或发生变化才算。
 
 ---
@@ -185,7 +188,7 @@ Invoke-RestMethod -Method Post -Uri $ep.url -Headers @{ Authorization = "Bearer 
 3. 文件是不是 5 分钟内一直带着临时后缀？看 `download_watch_status`。
 4. 看 Core 日志里有没有 `下载守望` / `目录扫描失败` / `fs.watch` 相关 warning。
 5. World 是否 `enabled: true`，`world-owners.json` 和依赖是否都改了。
-6. `delivered.json` 里已有 `路径|大小|mtime` 的旧记录时不会重报；确认不是同一个文件。
+6. `<dataDir>\download-watch\delivered.json` 里已有 `路径|大小|mtime` 的旧记录时不会重报；确认不是同一个文件。
 
 ### 事件到了但模型没被叫醒
 
@@ -228,14 +231,14 @@ npm test
 
 - 写文件 → 稳定 → 判完成（并断言 `trigger: 'flush'`）
 - `.part` 改名成正式文件 → 判完成
-- 同一文件多轮扫描不重复推
+- 同一文件多轮扫描不重复推；`delivered.json` 超 500 条（测试里 maxDelivered=2）淘汰最旧
 - 持续增长期间不判完成，停止增长后才推
-- 临时文件长时间无变化 → `download.stalled`
+- 临时文件长时间无变化 → `download.stalled`；第一次推送失败下一拍补发
 - 目录 add/list/remove 立即生效并持久化
-- HTTP Bearer 校验、上报事件、stop 后删 endpoint/关端口
+- HTTP Bearer 校验、上报事件、并发 POST 去重、stop 后删 endpoint/关端口
 - 登记前已退出 PID 的 `alreadyExited` 通知
-- 进程退出事件
-- stop 后不再推事件
+- 进程退出事件、`matchName` 改盯子进程、推送失败补发、助手打不开句柄时不误报
+- stop 后不再推事件；start/stop 并发不残留资源；同一实例 stop→start 不重报
 
 > 在 DSH 的 Windows 沙箱里，`node --test` 会因为测试 runner 用管道 spawn 子进程而被拒绝（EPERM），直接用 `node selftest.ts` 即可。正常终端里两种都行。
 
@@ -243,14 +246,16 @@ npm test
 
 ## 验收对照
 
-- [x] 文件稳定/改名 5 秒内收到 `download.completed`（自测用 250ms 稳定阈值验证逻辑；真实 2 秒默认值未改）
-- [x] 重启后同一文件不重报（`delivered.json` + 启动基线；自测覆盖去重与持久化）
-- [x] 手动加/删监视目录立即生效（自测覆盖）
-- [x] `watch_process` 进程退出 12 秒内收到 `process.exited`（轮询 2 秒，自测用 50ms 验证）
-- [x] `stop()` 后无定时器/端口残留（自测覆盖）
+真机验收（需要装进 Coopanion 并重启 Core；当前环境未做）：
+
+- [ ] 文件稳定/改名 5 秒内收到 `download.completed`，且模型被唤醒（自测用 250ms 稳定阈值验证逻辑；默认 2 秒实测约 4.05 秒）
+- [ ] 重启 Coopanion 后同一文件不重报（`delivered.json` + 启动基线；自测覆盖）
+- [ ] 手动加/删监视目录立即生效（自测覆盖）
+- [ ] `watch_process` 登记 sleep 10 秒进程，12 秒内收到 `process.exited` 且退出码正确（自测验证事件到达；DSH 沙箱拿不到退出码，真机待验）
+- [ ] `stop()` 后无定时器/端口残留（自测覆盖，真机日志待看）
 - [x] 文字全中文，README 可照着装
 
-真机 Coopanion 安装、20 MB `curl` 验收和 GitHub 推送还没做，原因见下。
+自测：`node selftest.ts`，22/22 通过。真机 Coopanion 安装、20 MB `curl` 验收和 GitHub 推送还没做，原因见下。
 
 ---
 
@@ -260,8 +265,10 @@ npm test
 - 不做 WebUI 设置页，配置走工具。
 - 不做断点续传、哈希校验。
 - `download.stalled` 本轮只认「临时后缀文件长时间无变化」；没有预期大小时，无法判断一个直接写正式文件的下载是否「明显小于预期」。
-- 进程树只做「按父 PID 找后代 + 按名字匹配」，不做 Job Object 级跟踪。
+- 进程树只做「按父 PID 找后代 + 按名字匹配」，不做 Job Object 级跟踪；壳在子进程出现前就退出时可能来不及接管。
+- 进程名优先用 `ProcessName` / CIM 名字；拿不到时用 label 或 PID，正文不会重复拼 PID。
 - Windows 之外没有退出码助手；`fs.watch` 的 `recursive` 在部分平台也不支持，只能靠定时扫描。
+- 合批窗口是「一个扫描周期 + 300ms」；如果两个文件恰好跨两个扫描周期完成，会分成两条事件（避免为了凑 2 秒把单文件完成延迟到 5 秒验收线之外）。
 
 ## 交付状态
 
