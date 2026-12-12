@@ -1,5 +1,5 @@
 ﻿# cortico-world-completion-watch（完成提醒）
-
+喜欢麻烦点一下star₍ᐢ.ˬ.ᐢ₎♡~
 > GitHub 仓库：<https://github.com/YizhimiaoYa-QAQ/cortico-world-completion-watch>（公开仓库；见文末「交付状态」）
 
 一个 Coopanion World。它在「你等的那个东西结束」的瞬间推一条 `trigger: 'flush'` 事件，把模型叫醒，而不是让模型 `Start-Sleep` 猜时间。
