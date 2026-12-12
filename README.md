@@ -1,6 +1,6 @@
 # cortico-world-download-watch（下载完成守望）
 
-> GitHub 仓库：<https://github.com/YizhimiaoYa/cortico-world-completion-watch>（仓库尚未创建，当前交付只含本地 git 提交；见文末「交付状态」）
+> GitHub 仓库：<https://github.com/YizhimiaoYa-QAQ/cortico-world-completion-watch>（私有仓库；见文末「交付状态」）
 
 一个 Coopanion World。它在「你等的那个东西结束」的瞬间推一条 `trigger: 'flush'` 事件，把模型叫醒，而不是让模型 `Start-Sleep` 猜时间。
 
@@ -272,9 +272,9 @@ npm test
 
 ## 交付状态
 
-- 代码、自测、文件清单已完成并从本地 git 提交。
+- 代码、自测、文件清单已完成并从本地 git 提交，已推送到 GitHub 私有仓库 `YizhimiaoYa-QAQ/cortico-world-completion-watch`。
 - 未安装进 Coopanion：安装要重启 Core，需先经 YizhimiaoYa 同意；本机也没有可用的审批通道。
-- GitHub 仓库未创建：本机没有 `gh` CLI、没有可用的 GitHub 凭据；`origin` 已按上面的地址配好，拿到凭据后 `git push -u origin main` 即可。
+- 真机验收（20MB 下载 5 秒内唤醒、重启不重报、退出码、stop 无泄漏）等装好后再跑。
 
 ## 许可
 
