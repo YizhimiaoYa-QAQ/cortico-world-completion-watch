@@ -483,7 +483,6 @@ function defaultDirectories(): string[] {
   const candidates = [
     join(home, 'Downloads'),
     join(home, 'Desktop'),
-    WIN ? 'G:\\coopanion\\data\\tmp' : '/tmp',
   ];
   const seen = new Set<string>();
   const result: string[] = [];
@@ -525,7 +524,7 @@ const TOOL_DIRS: ToolDef = {
   description: [
     '查看、添加或移除下载守望的监视目录。',
     'action=list 列出目录；action=add 配合 path 添加；action=remove 配合 path 移除。',
-    '默认监视用户下载目录、桌面和 G:\\coopanion\\data\\tmp。修改立即生效，不需要重启。',
+    '默认监视用户下载目录和桌面。修改立即生效，不需要重启。',
   ].join(' '),
   parameters: {
     type: 'object',

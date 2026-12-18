@@ -1,5 +1,10 @@
 ﻿# Changelog
 
+## 未发布
+
+- 默认监视目录改为仅 `Downloads` 与 `Desktop`（移除原先在 Windows 上写死的本机路径，以及非 Windows 上的 `/tmp`）；`download_watch_dirs` 的工具描述同步更新。
+- README 重写为发布版文档。
+
 ## 0.2.0 — 2026-12-12
 
 新增 World 页 WebUI 设置面板。
