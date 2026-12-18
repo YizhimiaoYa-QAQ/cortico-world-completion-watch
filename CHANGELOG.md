@@ -1,6 +1,6 @@
-# Changelog
+﻿# Changelog
 
-## 未发布
+## 0.3.0 — 2026-12-18
 
 - 默认监视目录改为仅 `Downloads` 与 `Desktop`（移除原先在 Windows 上写死的本机路径，以及非 Windows 上的 `/tmp`）；`download_watch_dirs` 的工具描述同步更新。
 - 新增「监听范围」配置 `worlds.completion-watch.scope`（`own` / `all`，默认 `own`，可热改）：`own` 只报 `watch_process` 登记的进程、助手添加的非默认目录里的文件以及 `watch_file` 登记的路径；`all` 报告所有监视目录里的下载，并自动发现机器上新出现的进程。配置组 schema 把该键放在最前，中英双语标题/说明。

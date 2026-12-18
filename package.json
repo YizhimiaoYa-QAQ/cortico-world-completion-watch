@@ -1,6 +1,6 @@
-﻿{
+{
   "name": "cortico-world-completion-watch",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "private": false,
   "description": "Coopanion World：文件落盘、临时文件改名或进程退出时，立即用 flush 事件把模型叫醒。",
