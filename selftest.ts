@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 自测：不依赖 Coopanion 宿主，用假 WorldHost 直接跑真实扫描/去重/HTTP/进程监视。
  *
  *   node --test selftest.ts
@@ -12,7 +12,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import type { WorldHost } from 'cortico/core/types.ts';
-import { CompletionWatchWorld, describe, isoNow, type CompletionWatchOptions } from './index.ts';
+import { CompletionWatchWorld, describe, isoNow, type CompletionWatchOptions, type SystemProcess } from './index.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -93,6 +93,8 @@ async function createHarness(
   const events: CapturedEvent[] = [];
   const warnings: string[] = [];
   const world = new CompletionWatchWorld('Asia/Shanghai', dataDir, {
+    // 老用例测的是无差别守望（现在对应 scope=all）；own 模式的排除行为在新增用例里单独测。
+    cfg: { enabled: false, scope: 'all' },
     defaultDirs: [watchDir],
     scanIntervalMs: 50,
     stableMs: 250,
@@ -459,6 +461,7 @@ test('重启：同一个文件第二次启动不重复上报（同一实例 stop
   const watchDir = join(root, 'watch');
   await mkdir(watchDir, { recursive: true });
   const options: CompletionWatchOptions = {
+    cfg: { enabled: false, scope: 'all' },
     defaultDirs: [watchDir], scanIntervalMs: 50, stableMs: 250,
     batchWindowMs: 20, processPollMs: 50, pathRateLimitMs: 0, http: false,
   };
@@ -545,7 +548,8 @@ test('定义：WorldDefinition 可按 Core 上下文构造，默认 disabled', a
       secret: () => '', storeSecret: () => undefined, persist: () => undefined, restart: async () => undefined,
     } as never);
     assert.equal(instance.id, 'completion-watch');
-    assert.equal(instance.tools().length, 4);
+    assert.equal(instance.tools().length, 5);
+    assert.equal(definition.defaults().scope, 'own');
     assert.deepEqual(instance.envPromptVars(), {});
   } finally {
     await rm(root, { recursive: true, force: true }).catch(() => undefined);
@@ -589,19 +593,28 @@ test('WebUI 声明：settings 面板与 completion-watch 配置组形状合法',
     'worlds.completion-watch.batchWindowMs',
     'worlds.completion-watch.maxTrackedFiles',
     'worlds.completion-watch.scanIntervalMs',
+    'worlds.completion-watch.scope',
     'worlds.completion-watch.stableMs',
     'worlds.completion-watch.stalledAfterMs',
   ].sort();
   assert.deepEqual(Object.keys(group.schema.properties).sort(), expected);
+  assert.equal(Object.keys(group.schema.properties)[0], 'worlds.completion-watch.scope', '监听范围应放在最前面');
+  const scopeProp = group.schema.properties['worlds.completion-watch.scope'];
+  assert.equal(scopeProp.type, 'string');
+  assert.deepEqual(scopeProp.enum, ['own', 'all']);
+  assert.equal(scopeProp.title, '监听范围');
+  assert.ok(scopeProp.description);
+  assert.equal(scopeProp['x-hot'], true);
   for (const [path, prop] of Object.entries(group.schema.properties)) {
     assert.match(path, /^worlds\.completion-watch\./);
-    assert.equal(prop.type, 'integer');
     assert.ok(prop.title, `${path} 需要 title`);
     assert.ok(prop.description, `${path} 需要 description`);
+    assert.equal(prop['x-hot'], true, `${path} 应声明热更新`);
+    if (path.endsWith('.scope')) continue;
+    assert.equal(prop.type, 'integer');
     assert.equal(typeof prop.minimum, 'number');
     assert.equal(typeof prop.maximum, 'number');
     assert.ok(prop.minimum! < prop.maximum!, `${path} 的 minimum 应小于 maximum`);
-    assert.equal(prop['x-hot'], true, `${path} 应声明热更新`);
   }
   for (const key of ['stableMs', 'scanIntervalMs', 'batchWindowMs', 'stalledAfterMs']) {
     assert.equal(group.schema.properties[`worlds.completion-watch.${key}`]['x-suffix'], 'ms', `${key} 应带 ms 单位`);
@@ -611,6 +624,7 @@ test('WebUI 声明：settings 面板与 completion-watch 配置组形状合法',
   assert.equal(en.label, 'Completion Watch');
   assert.equal(en.panels?.[0].id, 'settings');
   assert.equal(en.config?.[0].id, 'completion-watch');
+  assert.equal(en.config?.[0].schema.properties['worlds.completion-watch.scope'].title, 'Watch scope');
 });
 
 test('WebUI invoke：status / config / addDir / removeDir / recentEvents', async (t) => {
@@ -619,16 +633,18 @@ test('WebUI invoke：status / config / addDir / removeDir / recentEvents', async
   const invoke = decl.invoke!;
 
   const status = await invoke('settings', 'status', []) as {
-    dirs: string[]; trackedFiles: number; recentEvents: unknown[]; watching: unknown[];
+    dirs: string[]; scope: string; trackedFiles: number; recentEvents: unknown[]; watching: unknown[];
     lastEventAt: string | null; started: boolean;
   };
   assert.deepEqual(status.dirs, [watchDir]);
+  assert.equal(status.scope, 'all');
   assert.equal(typeof status.trackedFiles, 'number');
   assert.ok(Array.isArray(status.recentEvents));
   assert.ok(Array.isArray(status.watching));
   assert.equal(status.started, true);
 
-  const settings = await invoke('settings', 'config', []) as Record<string, number>;
+  const settings = await invoke('settings', 'config', []) as Record<string, number | string>;
+  assert.equal(settings.scope, 'all');
   assert.equal(settings.stableMs, 250);
   assert.equal(settings.scanIntervalMs, 50);
   assert.equal(settings.batchWindowMs, 20);
@@ -676,7 +692,7 @@ test('WebUI 热更新：cfg.stableMs 改了之后判定时间真的变了', asyn
   const watchDir = join(root, 'watch');
   await mkdir(watchDir, { recursive: true });
   const events: CapturedEvent[] = [];
-  const cfg = { enabled: true, stableMs: 1_500 };
+  const cfg = { enabled: true, scope: 'all' as const, stableMs: 1_500 };
   const world = new CompletionWatchWorld('Asia/Shanghai', dataDir, {
     cfg,
     defaultDirs: [watchDir],
@@ -719,9 +735,10 @@ test('WebUI 配置声明与 defaults() 的键和默认值一致', async (t) => {
     .sort();
 
   const definition = (await import('./index.ts')).default;
-  const defaults = definition.defaults() as unknown as Record<string, number | boolean>;
+  const defaults = definition.defaults() as unknown as Record<string, number | boolean | string>;
   const defaultKeys = Object.keys(defaults).filter((key) => key !== 'enabled').sort();
   assert.deepEqual(paths, defaultKeys, 'schema 的键必须与 defaults() 一一对应（enabled 除外）');
+  assert.equal(defaults.scope, 'own');
   assert.equal(defaults.stableMs, 2_000);
   assert.equal(defaults.scanIntervalMs, 2_000);
   assert.equal(defaults.batchWindowMs, 300);
@@ -735,14 +752,16 @@ test('WebUI 配置声明与 defaults() 的键和默认值一致', async (t) => {
     defaultDirs: [],
     http: false,
   });
-  const old = await oldWorld.webUi('zh').invoke!('settings', 'config', []) as Record<string, number>;
+  const old = await oldWorld.webUi('zh').invoke!('settings', 'config', []) as Record<string, number | string>;
   assert.deepEqual(old, {
+    scope: 'own',
     stableMs: 2_000,
     scanIntervalMs: 2_000,
     batchWindowMs: 300,
     stalledAfterMs: 5 * 60_000,
     maxTrackedFiles: 500,
   });
+  assert.equal((oldCfg as Record<string, unknown>).scope, 'own', '构造时应把默认 scope 补进活配置段');
   assert.equal((oldCfg as Record<string, unknown>).stableMs, 2_000, '构造时应把默认值补进活配置段');
   assert.equal((oldCfg as Record<string, unknown>).maxTrackedFiles, 500);
 });
@@ -762,4 +781,215 @@ test('WebUI 产物：dist/webui.js 默认导出 { panels: { settings: { mount } 
   assert.ok(bundle?.panels, '默认导出应有 panels');
   assert.equal(typeof bundle.panels.settings?.mount, 'function', 'settings 面板应提供 mount');
   assert.equal(typeof (bundle.panels.settings as { mount: unknown }).mount, 'function');
+});
+
+// ---------------------------------------------------------------------------
+// 14. 监听范围：scope 配置、own/all 过滤、watch_file、自动发现进程
+// ---------------------------------------------------------------------------
+
+test('配置：scope 声明在最前、默认 own、非法值回落 own', async (t) => {
+  const definition = (await import('./index.ts')).default;
+  const defaults = definition.defaults() as unknown as Record<string, unknown>;
+  assert.equal(defaults.scope, 'own');
+
+  const { world } = await createHarness(t);
+  const group = world.webUi('zh').config![0];
+  const scope = group.schema.properties['worlds.completion-watch.scope'];
+  assert.ok(scope, 'schema 应声明 worlds.completion-watch.scope');
+  assert.equal(scope.type, 'string');
+  assert.deepEqual(scope.enum, ['own', 'all']);
+  assert.equal(scope.title, '监听范围');
+  assert.match(scope.description ?? '', /own/);
+  assert.match(scope.description ?? '', /all/);
+  assert.equal(scope['x-hot'], true);
+
+  const badCfg = { enabled: true, scope: 'bogus' as unknown as 'own' | 'all' };
+  const badWorld = new CompletionWatchWorld('UTC', join(tmpdir(), 'completion-watch-bad-scope'), {
+    cfg: badCfg,
+    defaultDirs: [],
+    http: false,
+  });
+  assert.equal((badCfg as Record<string, unknown>).scope, 'own', '非法 scope 应回落到 own');
+  const settings = await badWorld.webUi('zh').invoke!('settings', 'config', []) as { scope: string };
+  assert.equal(settings.scope, 'own');
+});
+
+test('own 模式：默认目录文件不报，助手添加的非默认目录照常报', async (t) => {
+  const harness = await createHarness(t, { cfg: { enabled: true, scope: 'own' as const } });
+  const { world, watchDir, root, events } = harness;
+
+  await writeFile(join(watchDir, 'own-default.bin'), Buffer.alloc(64, 1));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 700));
+  assert.equal(completedFor(events, 'own-default.bin').length, 0, 'own 模式不应上报默认目录里的文件');
+
+  const addedDir = join(root, 'assistant-added');
+  await mkdir(addedDir, { recursive: true });
+  const dirsTool = world.tools().find((tool) => tool.name === 'download_watch_dirs')!;
+  const added = await dirsTool.handler({ action: 'add', path: addedDir }, {} as never);
+  assert.match(String(added), /已添加监视目录/);
+  await writeFile(join(addedDir, 'own-added.bin'), Buffer.alloc(64, 2));
+  await waitFor(() => completedFor(events, 'own-added.bin').length === 1, 5_000, '助手目录完成事件');
+  assert.equal(completedFor(events, 'own-default.bin').length, 0, '默认目录文件仍不应上报');
+});
+
+test('watch_file：登记默认目录文件照常完成，.part 长时间不动报 stalled，改名规则生效', async (t) => {
+  const harness = await createHarness(t, { cfg: { enabled: true, scope: 'own' as const } });
+  const { world, watchDir, root, events } = harness;
+  const tool = world.tools().find((item) => item.name === 'watch_file')!;
+  assert.ok(tool, '应提供 watch_file 工具');
+
+  const target = join(watchDir, 'registered.bin');
+  const registered = await tool.handler({ path: target, label: '登记的目标' }, {} as never);
+  assert.match(String(registered), /已登记等待文件/);
+  const duplicate = await tool.handler({ path: target }, {} as never);
+  assert.match(String(duplicate), /已经登记/);
+
+  const statusTool = world.tools().find((item) => item.name === 'download_watch_status')!;
+  const pendingStatus = String(await statusTool.handler({}, {} as never));
+  assert.match(pendingStatus, /watch_file 登记的文件/);
+  assert.match(pendingStatus, /registered\.bin/);
+
+  await writeFile(target, Buffer.alloc(128, 3));
+  await waitFor(() => completedFor(events, 'registered.bin').length === 1, 5_000, 'watch_file 完成事件');
+  const completed = completedFor(events, 'registered.bin')[0];
+  assert.match(completed.text, /登记的目标/, 'label 应替代文件名显示');
+  assert.match(completed.text, /registered\.bin/, '路径仍应保留');
+  assert.equal(completed.trigger, 'flush');
+
+  const stalledPath = join(watchDir, 'waiting.part');
+  await tool.handler({ path: stalledPath, label: '卡住的包' }, {} as never);
+  await writeFile(stalledPath, Buffer.alloc(256, 4));
+  await waitFor(
+    () => events.some((event) => event.type === 'download.stalled' && event.text.includes('waiting.part')),
+    5_000,
+    'watch_file stalled',
+  );
+  const stalled = events.find((event) => event.type === 'download.stalled' && event.text.includes('waiting.part'))!;
+  assert.match(stalled.text, /卡住的包/);
+
+  // 非监视目录里的登记路径：伴生 .part 消失、正式文件出现后按改名规则判完成。
+  const outside = join(root, 'outside-dir');
+  await mkdir(outside, { recursive: true });
+  const finalPath = join(outside, 'renamed.zip');
+  const tempPath = join(outside, 'renamed.zip.part');
+  await tool.handler({ path: finalPath }, {} as never);
+  await writeFile(tempPath, Buffer.alloc(512, 5));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+  await rename(tempPath, finalPath);
+  await waitFor(() => completedFor(events, 'renamed.zip').length === 1, 5_000, 'watch_file 改名完成');
+
+  const invalid = await tool.handler({ path: watchDir }, {} as never);
+  assert.match(String(invalid), /路径非法/);
+  const empty = await tool.handler({}, {} as never);
+  assert.match(String(empty), /路径非法/);
+});
+
+test('all 模式：默认目录里的文件照常上报', async (t) => {
+  const { watchDir, events } = await createHarness(t, { cfg: { enabled: true, scope: 'all' as const } });
+  await writeFile(join(watchDir, 'all-default.bin'), Buffer.alloc(64, 6));
+  await waitFor(() => completedFor(events, 'all-default.bin').length === 1, 5_000, 'all 默认目录完成事件');
+});
+
+test('all 自动发现进程：存活超过 3 秒的退出才报，短命/自身/旧进程不报', async (t) => {
+  const fake: SystemProcess[] = [];
+  let calls = 0;
+  const { events } = await createHarness(t, {
+    cfg: { enabled: true, scope: 'all' as const },
+    listProcesses: async () => {
+      calls += 1;
+      return fake.map((item) => ({ ...item }));
+    },
+  });
+
+  const longPid = 4_242_001;
+  const shortPid = 4_242_002;
+  const oldPid = 4_242_003;
+  const base = Date.now();
+  fake.push(
+    { pid: longPid, name: 'fake-long.exe', startedAt: base },
+    { pid: shortPid, name: 'fake-short.exe', startedAt: base },
+    { pid: process.pid, name: 'core.exe', startedAt: base },
+    { pid: oldPid, name: 'fake-old.exe', startedAt: base - 60_000 },
+  );
+
+  await new Promise((resolveWait) => setTimeout(resolveWait, 700));
+  const shortIndex = fake.findIndex((item) => item.pid === shortPid);
+  if (shortIndex >= 0) fake.splice(shortIndex, 1);
+  await new Promise((resolveWait) => setTimeout(resolveWait, 3_000));
+
+  const ignored = [shortPid, oldPid, process.pid];
+  assert.equal(
+    events.some((event) => event.type === 'process.exited' && ignored.includes(event.meta?.pid as number)),
+    false,
+    '短命/自身/旧进程不应推送 process.exited',
+  );
+
+  for (const pid of [longPid, process.pid, oldPid]) {
+    const index = fake.findIndex((item) => item.pid === pid);
+    if (index >= 0) fake.splice(index, 1);
+  }
+  await waitFor(
+    () => events.some((event) => event.type === 'process.exited' && event.meta?.pid === longPid),
+    5_000,
+    '自动发现进程退出事件',
+  );
+  const event = events.find((item) => item.type === 'process.exited' && item.meta?.pid === longPid)!;
+  assert.equal(event.trigger, 'flush');
+  assert.match(event.text, /自动发现/);
+  assert.match(event.text, /fake-long/);
+  assert.equal(event.meta?.autoDiscovered, true);
+  assert.equal(event.meta?.exitCode, null);
+  assert.ok(calls > 0, '应调用注入的进程源');
+
+  await new Promise((resolveWait) => setTimeout(resolveWait, 300));
+  assert.equal(
+    events.some((event) => event.type === 'process.exited' && ignored.includes(event.meta?.pid as number)),
+    false,
+    '被忽略的 PID 不应补报',
+  );
+});
+
+test('own 模式：不列系统进程，也不自动发现进程', async (t) => {
+  const fake: SystemProcess[] = [];
+  let calls = 0;
+  const { events } = await createHarness(t, {
+    cfg: { enabled: true, scope: 'own' as const },
+    listProcesses: async () => {
+      calls += 1;
+      return fake;
+    },
+  });
+  const pid = 4_242_010;
+  fake.push({ pid, name: 'fake-own.exe', startedAt: Date.now() });
+  await new Promise((resolveWait) => setTimeout(resolveWait, 3_600));
+  fake.length = 0;
+  await new Promise((resolveWait) => setTimeout(resolveWait, 500));
+  assert.equal(calls, 0, 'own 模式不应调用进程表来源');
+  assert.equal(events.some((event) => event.type === 'process.exited' && event.meta?.pid === pid), false);
+});
+
+test('WebUI scope：status/config 带 scope，活 cfg 切换后下一拍生效', async (t) => {
+  const cfg = { enabled: true, scope: 'own' as 'own' | 'all' };
+  const { world, watchDir, events } = await createHarness(t, { cfg });
+  const invoke = world.webUi('zh').invoke!;
+
+  const settings = await invoke('settings', 'config', []) as { scope: string };
+  assert.equal(settings.scope, 'own');
+  const status = await invoke('settings', 'status', []) as { scope: string };
+  assert.equal(status.scope, 'own');
+
+  await writeFile(join(watchDir, 'scope-hot.bin'), Buffer.alloc(64, 7));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 600));
+  assert.equal(completedFor(events, 'scope-hot.bin').length, 0, 'own 下默认目录文件不报');
+
+  // 框架的 ctx.setConfig 保存后更新活 cfg；这里直接改活 cfg 验证下一拍立即生效。
+  cfg.scope = 'all';
+  assert.equal(((await invoke('settings', 'status', [])) as { scope: string }).scope, 'all');
+  assert.equal(((await invoke('settings', 'config', [])) as { scope: string }).scope, 'all');
+  await waitFor(() => completedFor(events, 'scope-hot.bin').length === 1, 5_000, '切 all 后上报默认目录文件');
+
+  cfg.scope = 'own';
+  await writeFile(join(watchDir, 'scope-hot-own.bin'), Buffer.alloc(64, 8));
+  await new Promise((resolveWait) => setTimeout(resolveWait, 600));
+  assert.equal(completedFor(events, 'scope-hot-own.bin').length, 0, '切回 own 后默认目录文件不再报');
 });

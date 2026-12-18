@@ -1,4 +1,4 @@
-﻿/* 完成提醒 · 设置面板。只补布局，卡片/表单/按钮/表格用框架样式。 */
+/* 完成提醒 · 设置面板。只补布局，卡片/表单/按钮/表格用框架样式。 */
 
 .dw-panel {
   display: flex;
@@ -25,6 +25,10 @@
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
+
+.dw-scope {
+  grid-column: 1 / -1;
 }
 
 .dw-field__head {

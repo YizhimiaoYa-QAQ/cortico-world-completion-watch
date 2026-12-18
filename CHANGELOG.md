@@ -1,9 +1,14 @@
-﻿# Changelog
+# Changelog
 
 ## 未发布
 
 - 默认监视目录改为仅 `Downloads` 与 `Desktop`（移除原先在 Windows 上写死的本机路径，以及非 Windows 上的 `/tmp`）；`download_watch_dirs` 的工具描述同步更新。
-- README 重写为发布版文档。
+- 新增「监听范围」配置 `worlds.completion-watch.scope`（`own` / `all`，默认 `own`，可热改）：`own` 只报 `watch_process` 登记的进程、助手添加的非默认目录里的文件以及 `watch_file` 登记的路径；`all` 报告所有监视目录里的下载，并自动发现机器上新出现的进程。配置组 schema 把该键放在最前，中英双语标题/说明。
+- 新增 `watch_file(path, label?)` 工具：登记等待中的文件，走同一套稳定/卡住/改名判定与去重合批限流；默认目录里的登记路径也上报；`download_watch_status` 会列出登记路径现状；`describe.json` 同步。
+- `all` 模式自动发现进程：每个扫描周期列系统进程表（Windows `Get-Process`），只追踪启动时间晚于 World 启动时间、未被登记、连续存在超过 3 秒（`AUTO_PROCESS_MIN_AGE_MS`）的新进程；退出推带「自动发现」标记的 `process.exited`；排除扩展自身/助手进程与已登记 PID；进程源可注入（`listProcesses`），自测不真实枚举系统进程；切回 `own` 停止自动发现。
+- WebUI 面板：状态卡显示当前监听范围，设置区新增两档分段切换并走 `ctx.setConfig` 保存；`webUiSettings()` / `webUiStatus()` 返回 `scope`；切到 `own` 显示说明提示；中英双语；`dist/webui.js` / `dist/webui.css` 重新构建。
+- 自测 28 → 35：新增 scope 配置声明/默认/非法回落、own 过滤、watch_file 完成/卡住/改名、all 默认目录上报、自动发现进程门槛与过滤、own 不自动发现、WebUI scope 热切换；老用例适配新默认 scope（扫描类用例显式使用 `scope=all`）。
+- README 补充「监听范围」小节、配置表 `scope` 行与 `watch_file` 工具文档。
 
 ## 0.2.0 — 2026-12-12
 

@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 完成提醒的设置面板。
  *
  * 状态卡、参数表单、监视目录和最近事件都走 WebUiPanelContext：
@@ -20,6 +20,7 @@ interface RecentEventView {
 
 interface StatusPayload {
   dirs: string[];
+  scope: 'own' | 'all';
   trackedFiles: number;
   recentEvents: RecentEventView[];
   watching: Array<{ pid: number; label: string; since: string }>;
@@ -28,6 +29,7 @@ interface StatusPayload {
 }
 
 interface SettingsPayload {
+  scope: 'own' | 'all';
   stableMs: number;
   scanIntervalMs: number;
   batchWindowMs: number;
@@ -53,6 +55,14 @@ interface Copy {
   filesStat: string;
   lastStat: string;
   procStat: string;
+  scopeStat: string;
+  scopeOwnShort: string;
+  scopeAllShort: string;
+  scope: string;
+  scopeOwn: string;
+  scopeAll: string;
+  scopeOwnHint: string;
+  scopeAllHint: string;
   inactive: string;
   formTitle: string;
   formDesc: string;
@@ -97,6 +107,14 @@ const COPY: { zh: Copy; en: Copy } = {
     filesStat: '跟踪文件',
     lastStat: '最近一次事件',
     procStat: '监视进程',
+    scopeStat: '监听范围',
+    scopeOwnShort: '只监听自己布置的任务',
+    scopeAllShort: '监听所有任务（含新进程）',
+    scope: '监听范围',
+    scopeOwn: '只监听自己布置的任务',
+    scopeAll: '监听所有任务',
+    scopeOwnHint: '只报你用 watch_process / watch_file 登记的、以及助手加进来的监视目录里的文件。',
+    scopeAllHint: '所有监视目录里的新下载，以及机器上新出现的进程（短命进程不报）。',
     inactive: '下载守望当前未启动，下面显示的是上次留下的目录设置。',
     formTitle: '判定参数',
     formDesc: '保存后立即生效，不需要重启；数值单位是毫秒（去重表上限是条数）。',
@@ -139,6 +157,14 @@ const COPY: { zh: Copy; en: Copy } = {
     filesStat: 'Tracked files',
     lastStat: 'Last event',
     procStat: 'Processes',
+    scopeStat: 'Watch scope',
+    scopeOwnShort: 'Own tasks only',
+    scopeAllShort: 'All tasks (incl. new processes)',
+    scope: 'Watch scope',
+    scopeOwn: 'Only tasks I set up',
+    scopeAll: 'All tasks',
+    scopeOwnHint: 'Only files from folders added by the assistant and processes/files registered with watch_process / watch_file are reported.',
+    scopeAllHint: 'New downloads in all watched folders and newly appeared processes on this machine (short-lived processes are ignored).',
     inactive: 'The watch is not running; the folder list below is the last saved setting.',
     formTitle: 'Detection settings',
     formDesc: 'Changes apply immediately without a restart. Times are milliseconds; the delivery log size is a count.',
@@ -224,6 +250,31 @@ async function mount(ctx: WebUiPanelContext): Promise<void> {
   // ---- 参数表单 -----------------------------------------------------------
   const formSheet = ctx.ui.sheet({ title: copy.formTitle, desc: copy.formDesc });
   const form = h('div', 'dw-form');
+  let selectedScope: 'own' | 'all' = 'own';
+  const scopeRow = h('div', 'dw-field dw-scope');
+  const scopeHead = h('span', 'dw-field__head');
+  scopeHead.append(h('span', 'dw-field__label', copy.scope));
+  const scopeHint = h('span', 'dw-field__hint');
+  const updateScopeHint = (): void => {
+    scopeHint.textContent = selectedScope === 'own' ? copy.scopeOwnHint : copy.scopeAllHint;
+  };
+  updateScopeHint();
+  const scopeControl = ctx.ui.segmented(
+    [
+      { value: 'own', label: copy.scopeOwn },
+      { value: 'all', label: copy.scopeAll },
+    ],
+    {
+      value: 'own',
+      onSelect: (value) => {
+        selectedScope = value === 'all' ? 'all' : 'own';
+        updateScopeHint();
+      },
+    },
+  );
+  scopeHead.append(scopeControl.el);
+  scopeRow.append(scopeHead, scopeHint);
+  form.append(scopeRow);
   const inputs = new Map<keyof SettingsPayload, HTMLInputElement>();
   for (const field of fieldSpecs(zh)) {
     const row = h('label', 'dw-field');
@@ -265,6 +316,7 @@ async function mount(ctx: WebUiPanelContext): Promise<void> {
 
   const renderStats = (status: StatusPayload): void => {
     const items = [
+      { k: copy.scopeStat, v: status.scope === 'all' ? copy.scopeAllShort : copy.scopeOwnShort },
       { k: copy.dirsStat, v: status.dirs.length },
       { k: copy.filesStat, v: status.trackedFiles },
       { k: copy.lastStat, v: status.lastEventAt ? ctx.ui.fmt.clock(status.lastEventAt) : '—' },
@@ -327,6 +379,9 @@ async function mount(ctx: WebUiPanelContext): Promise<void> {
     try {
       const settings = await ctx.invoke<SettingsPayload>('config');
       if (ctx.signal.aborted) return;
+      selectedScope = settings.scope === 'all' ? 'all' : 'own';
+      scopeControl.setValue(selectedScope);
+      updateScopeHint();
       for (const field of fieldSpecs(zh)) {
         const input = inputs.get(field.key);
         if (!input) continue;
@@ -340,7 +395,9 @@ async function mount(ctx: WebUiPanelContext): Promise<void> {
   };
 
   const save = async (): Promise<void> => {
-    const values: Record<string, number> = {};
+    const values: Record<string, number | string> = {
+      'worlds.completion-watch.scope': selectedScope,
+    };
     for (const field of fieldSpecs(zh)) {
       const input = inputs.get(field.key);
       if (!input) continue;

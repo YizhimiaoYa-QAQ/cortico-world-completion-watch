@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "download_watch_dirs",
-      "description": "查看、添加或移除下载守望的监视目录。 action=list 列出目录；action=add 配合 path 添加；action=remove 配合 path 移除。 默认监视用户下载目录和桌面。修改立即生效，不需要重启。",
+      "description": "查看、添加或移除下载守望的监视目录。 action=list 列出目录；action=add 配合 path 添加；action=remove 配合 path 移除。 默认监视用户下载目录和桌面。修改立即生效，不需要重启。 scope=own 时默认目录里的文件不上报，通过本工具添加的非默认目录照常上报；scope=all 时所有监视目录都上报。",
       "parameters": {
         "type": "object",
         "properties": {
@@ -24,7 +24,7 @@
     },
     {
       "name": "download_watch_status",
-      "description": "列出当前正在下载/刚落盘但还没稳定判定完成的文件，含完整路径、大小和已持续时长。",
+      "description": "列出当前正在下载/刚落盘但还没稳定判定完成的文件，含完整路径、大小和已持续时长；同时列出 watch_file 登记的路径现状。",
       "parameters": {
         "type": "object",
         "properties": {},
@@ -34,8 +34,29 @@
       "summary": "查看正在下载、尚未判定完成的文件。"
     },
     {
+      "name": "watch_file",
+      "description": "登记一个正在等待的文件路径。 文件出现并稳定（或伴生临时文件改名为正式文件）后推送 download.completed；临时文件长时间无变化推送 download.stalled。 即使文件在默认下载目录里也会上报；同一路径重复登记不重复记录。状态存内存，World 重启后清空。",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "要等待的文件路径（绝对路径或 ~ 开头）。"
+          },
+          "label": {
+            "type": "string",
+            "description": "可选。事件文字里替代文件名显示的短标签。"
+          }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      },
+      "tags": ["act", "write"],
+      "summary": "登记一个等待中的文件路径，出现并稳定后通知。"
+    },
+    {
       "name": "watch_process",
-      "description": "登记一个进程 PID 给下载守望。进程一退出就立刻推送 process.exited（退出码 + 运行时长）。 适合 Start-Process 起的构建、pnpm install、解压、模拟器/游戏。 如果 PID 只是 cmd.exe / powershell 之类的壳，可传 matchName（如 \"node.exe\"）让扩展改盯它下面真正干活的子进程。 进程在登记前就已退出时，会立即推一条带 alreadyExited 的通知。",
+      "description": "登记一个进程 PID 给下载守望。进程一退出就立刻推送 process.exited（退出码 + 运行时长）。 适合 Start-Process 起的构建、pnpm install、解压、模拟器/游戏。 如果 PID 只是 cmd.exe / powershell 之类的壳，可传 matchName（如 \"node.exe\"）让扩展改盯它下面真正干活的子进程。 进程在登记前就已退出时，会立即推一条带 alreadyExited 的通知。 scope=own 时只报登记过的进程；scope=all 时还会自动发现机器上新出现的进程。",
       "parameters": {
         "type": "object",
         "properties": {

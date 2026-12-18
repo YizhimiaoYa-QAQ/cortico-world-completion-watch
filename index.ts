@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 完成提醒 World。
  *
  * 两件事：
@@ -42,6 +42,19 @@ const DEFAULT_PROCESS_POLL_MS = 2_000;
 const HTTP_BODY_LIMIT = 64 * 1024;
 /** WebUI 最近事件表保留多少条。 */
 const RECENT_EVENT_LIMIT = 50;
+/** all 模式下自动发现的进程至少要连续存在这么久才正式纳入追踪（过滤短命进程）。 */
+const AUTO_PROCESS_MIN_AGE_MS = 3_000;
+
+/** 系统进程表里的一行，供 all 模式自动发现新进程。 */
+export interface SystemProcess {
+  pid: number;
+  name?: string;
+  /** 进程启动时间（Unix 毫秒）；早于 World 启动时间或缺失的进程不算新进程。 */
+  startedAt?: number;
+}
+
+/** 可注入的进程表来源；默认实现 Windows 上用 Get-Process。 */
+export type ProcessLister = () => Promise<SystemProcess[]>;
 
 export interface CompletionWatchOptions {
   /** 完成判定的稳定时长，默认 2000ms。 */
@@ -70,13 +83,17 @@ export interface CompletionWatchOptions {
   http?: boolean;
   /** 测试用：是否创建 fs.watch，默认 true。 */
   fsWatch?: boolean;
+  /** 测试用：系统进程表来源；不注入时 Windows 上用 Get-Process，其他平台为空。 */
+  listProcesses?: ProcessLister;
   /** 测试用：日志。 */
   log?: (level: 'warn' | 'info', message: string, error?: unknown) => void;
 }
 
-/** `worlds.completion-watch` 配置段；数值键都可热改。 */
+/** `worlds.completion-watch` 配置段；所有键都可热改。 */
 export interface CompletionWatchConfig {
   enabled: boolean;
+  /** 监听范围：own = 只监听自己布置的任务，all = 监听所有任务。默认 own。 */
+  scope?: 'own' | 'all';
   /** 完成判定的稳定时长，默认 2000ms。 */
   stableMs?: number;
   /** 全量扫描间隔，默认 2000ms。 */
@@ -92,12 +109,17 @@ export interface CompletionWatchConfig {
 /** 老配置段没有这些键时也保持原来的取值。 */
 export const DOWNLOAD_WATCH_DEFAULTS = {
   enabled: false,
+  scope: 'own',
   stableMs: 2_000,
   scanIntervalMs: 2_000,
   batchWindowMs: 300,
   stalledAfterMs: 5 * 60_000,
   maxTrackedFiles: 500,
 } as const;
+
+function normalizeScope(value: unknown): 'own' | 'all' {
+  return value === 'all' ? 'all' : 'own';
+}
 
 /** 数值配置的合法区间，和 WebUI schema 一致；手改的 config.json 也夹回范围。 */
 const DOWNLOAD_WATCH_LIMITS: Readonly<Record<string, readonly [number, number]>> = {
@@ -117,6 +139,10 @@ function applyConfigDefaults(cfg: CompletionWatchConfig): void {
   for (const [key, fallback] of Object.entries(DOWNLOAD_WATCH_DEFAULTS)) {
     if (key === 'enabled') continue;
     const value = target[key];
+    if (key === 'scope') {
+      target[key] = normalizeScope(value);
+      continue;
+    }
     const range = DOWNLOAD_WATCH_LIMITS[key];
     if (typeof value !== 'number' || !Number.isFinite(value)) {
       target[key] = fallback;
@@ -137,9 +163,18 @@ export function CompletionWatchConfigGroup(language: Language = 'zh'): ConfigGro
       type: 'object',
       title: zh ? '完成提醒' : 'Completion Watch',
       description: zh
-        ? '判定完成和卡住的时间参数。保存后立即生效，不需要重启。'
-        : 'Timing for completion and stall detection. Changes apply immediately.',
+        ? '监听范围与判定完成/卡住的时间参数。保存后立即生效，不需要重启。'
+        : 'Watch scope and timing for completion and stall detection. Changes apply immediately.',
       properties: {
+        [`worlds.${ID}.scope`]: {
+          type: 'string',
+          enum: ['own', 'all'],
+          title: zh ? '监听范围' : 'Watch scope',
+          'x-hot': true,
+          description: zh
+            ? 'own：只监听我布置的任务（进程守望登记的、我加进来的监视目录、watch_file 登记的文件）。all：监听所有任务（所有监视目录里的下载 + 机器上新出现的进程）。'
+            : 'own: only tasks I set up (processes registered with watch_process, folders added to the watch list, files registered with watch_file). all: all tasks on this machine (downloads in every watched folder + newly appeared processes).',
+        },
         [`worlds.${ID}.stableMs`]: {
           type: 'integer',
           title: zh ? '稳定判定时长' : 'Stable for',
@@ -274,6 +309,7 @@ export interface CompletionWatchWatching {
 
 export interface CompletionWatchStatus {
   dirs: string[];
+  scope: 'own' | 'all';
   trackedFiles: number;
   recentEvents: CompletionWatchRecentEvent[];
   watching: CompletionWatchWatching[];
@@ -282,6 +318,7 @@ export interface CompletionWatchStatus {
 }
 
 export interface CompletionWatchSettings {
+  scope: 'own' | 'all';
   stableMs: number;
   scanIntervalMs: number;
   batchWindowMs: number;
@@ -302,6 +339,25 @@ interface RecentEvent {
 type DirectoryCheck =
   | { ok: true; full: string }
   | { ok: false; reason: 'required' | 'missing' | 'not-directory'; full: string };
+
+interface WatchedFile {
+  path: string;
+  label?: string;
+  registeredAt: number;
+}
+
+interface AutoProcessRecord {
+  pid: number;
+  name?: string;
+  processStartedAt?: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+  tracked: boolean;
+  done: boolean;
+  sending: boolean;
+  pending?: ProcessPayload;
+  nextRetryAt: number;
+}
 
 interface TrackedProcess {
   pid: number;
@@ -358,6 +414,14 @@ function isCompanionTemp(finalName: string, tempName: string): boolean {
 function normalizePath(value: string): string {
   const full = resolve(value);
   return WIN ? full.toLowerCase() : full;
+}
+
+/** 展开开头的 ~ / ~\ / ~/；其余路径交给 resolve。 */
+function expandHomePath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed === '~') return homedir();
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) return join(homedir(), trimmed.slice(2));
+  return trimmed;
 }
 
 /** 去掉末尾分隔符后的根路径；用于前缀判断。 */
@@ -525,6 +589,7 @@ const TOOL_DIRS: ToolDef = {
     '查看、添加或移除下载守望的监视目录。',
     'action=list 列出目录；action=add 配合 path 添加；action=remove 配合 path 移除。',
     '默认监视用户下载目录和桌面。修改立即生效，不需要重启。',
+    'scope=own 时默认目录里的文件不上报，通过本工具添加的非默认目录照常上报；scope=all 时所有监视目录都上报。',
   ].join(' '),
   parameters: {
     type: 'object',
@@ -541,9 +606,29 @@ const TOOL_DIRS: ToolDef = {
 
 const TOOL_STATUS: ToolDef = {
   name: 'download_watch_status',
-  description: '列出当前正在下载/刚落盘但还没稳定判定完成的文件，含完整路径、大小和已持续时长。',
+  description: '列出当前正在下载/刚落盘但还没稳定判定完成的文件，含完整路径、大小和已持续时长；同时列出 watch_file 登记的路径现状。',
   parameters: { type: 'object', properties: {}, additionalProperties: false },
   tags: ['read', 'snapshot'],
+  handler: async () => '',
+};
+
+const TOOL_WATCH_FILE: ToolDef = {
+  name: 'watch_file',
+  description: [
+    '登记一个正在等待的文件路径。',
+    '文件出现并稳定（或伴生临时文件改名为正式文件）后推送 download.completed；临时文件长时间无变化推送 download.stalled。',
+    '即使文件在默认下载目录里也会上报；同一路径重复登记不重复记录。状态存内存，World 重启后清空。',
+  ].join(' '),
+  parameters: {
+    type: 'object',
+    properties: {
+      path: { type: 'string', description: '要等待的文件路径（绝对路径或 ~ 开头）。' },
+      label: { type: 'string', description: '可选。事件文字里替代文件名显示的短标签。' },
+    },
+    required: ['path'],
+    additionalProperties: false,
+  },
+  tags: ['act', 'write'],
   handler: async () => '',
 };
 
@@ -554,6 +639,7 @@ const TOOL_PROCESS: ToolDef = {
     '适合 Start-Process 起的构建、pnpm install、解压、模拟器/游戏。',
     '如果 PID 只是 cmd.exe / powershell 之类的壳，可传 matchName（如 "node.exe"）让扩展改盯它下面真正干活的子进程。',
     '进程在登记前就已退出时，会立即推一条带 alreadyExited 的通知。',
+    'scope=own 时只报登记过的进程；scope=all 时还会自动发现机器上新出现的进程。',
   ].join(' '),
   parameters: {
     type: 'object',
@@ -577,7 +663,7 @@ const TOOL_PROCESS_STATUS: ToolDef = {
   handler: async () => '',
 };
 
-const DESCRIBE_TOOLS = [TOOL_DIRS, TOOL_STATUS, TOOL_PROCESS, TOOL_PROCESS_STATUS].map((tool) => ({
+const DESCRIBE_TOOLS = [TOOL_DIRS, TOOL_STATUS, TOOL_WATCH_FILE, TOOL_PROCESS, TOOL_PROCESS_STATUS].map((tool) => ({
   name: tool.name,
   description: tool.description,
   parameters: tool.parameters,
@@ -585,6 +671,7 @@ const DESCRIBE_TOOLS = [TOOL_DIRS, TOOL_STATUS, TOOL_PROCESS, TOOL_PROCESS_STATU
   summary: {
     'download_watch_dirs': '查看、添加或移除下载守望的监视目录。',
     'download_watch_status': '查看正在下载、尚未判定完成的文件。',
+    'watch_file': '登记一个等待中的文件路径，出现并稳定后通知。',
     'watch_process': '登记一个 PID，进程退出立刻通知。',
     'watch_process_status': '查看正在监视的进程。',
   }[tool.name],
@@ -640,6 +727,7 @@ export class CompletionWatchWorld implements World {
   private readonly defaultDirs: string[];
   private readonly httpEnabled: boolean;
   private readonly fsWatchEnabled: boolean;
+  private readonly listProcessesOverride?: ProcessLister;
   private readonly debugLog: CompletionWatchOptions['log'];
 
   private host: WorldHost | null = null;
@@ -668,6 +756,12 @@ export class CompletionWatchWorld implements World {
   private server: Server | null = null;
   private token = '';
   private processes = new Map<number, TrackedProcess>();
+  private readonly watchedFiles = new Map<string, WatchedFile>();
+  private readonly autoProcesses = new Map<number, AutoProcessRecord>();
+  private readonly helperPids = new Set<number>();
+  private autoTicking = false;
+  private autoWarned = false;
+  private worldStartedAt = 0;
   private ticking = false;
   private helpers = new Set<ChildProcess>();
   private readonly helperFiles = new Set<string>();
@@ -689,6 +783,7 @@ export class CompletionWatchWorld implements World {
     this.defaultDirs = options.defaultDirs ?? defaultDirectories();
     this.httpEnabled = options.http !== false;
     this.fsWatchEnabled = options.fsWatch !== false;
+    this.listProcessesOverride = options.listProcesses;
     this.debugLog = options.log;
   }
 
@@ -714,6 +809,11 @@ export class CompletionWatchWorld implements World {
     return Math.max(1, Math.floor(value));
   }
 
+  /** 监听范围每次现读活配置：热改后下一拍扫描/进程轮询立即按新 scope 判定。 */
+  private get scope(): 'own' | 'all' {
+    return normalizeScope(this.cfg.scope);
+  }
+
   // ---- 生命周期 -----------------------------------------------------------
 
   /** start/stop 串行执行：stop 可以安全地和 start 并发调用，不会留下半启动的资源。 */
@@ -736,6 +836,11 @@ export class CompletionWatchWorld implements World {
     this.host = host;
     this.stopping = false;
     this.started = true;
+    this.worldStartedAt = Date.now();
+    this.watchedFiles.clear();
+    this.autoProcesses.clear();
+    this.autoTicking = false;
+    this.autoWarned = false;
     // 防御：上一轮 stop 若在极端并发下留下进程记录，先清掉，避免重启后补发陈旧 event。
     for (const record of this.processes.values()) {
       record.done = true;
@@ -746,6 +851,7 @@ export class CompletionWatchWorld implements World {
       try { helper.kill(); } catch { /* 已退出 */ }
     }
     this.helpers.clear();
+    this.helperPids.clear();
     try {
       await mkdir(this.dataDir, { recursive: true, mode: 0o700 });
       await this.loadSettings();
@@ -772,7 +878,7 @@ export class CompletionWatchWorld implements World {
   private async stopNow(): Promise<void> {
     const hasResources = this.started || this.server !== null || this.watchers.size > 0
       || this.scanTimer !== undefined || this.processTimer !== undefined
-      || this.helpers.size > 0 || this.processes.size > 0;
+      || this.helpers.size > 0 || this.processes.size > 0 || this.autoProcesses.size > 0;
     if (!hasResources) return;
     this.stopping = true;
     this.started = false;
@@ -801,6 +907,11 @@ export class CompletionWatchWorld implements World {
       try { helper.kill(); } catch { /* 已退出 */ }
     }
     this.helpers.clear();
+    this.helperPids.clear();
+    this.autoProcesses.clear();
+    this.autoTicking = false;
+    this.watchedFiles.clear();
+    this.worldStartedAt = 0;
     for (const file of this.helperFiles) {
       await rm(file, { force: true }).catch(() => undefined);
     }
@@ -870,6 +981,10 @@ export class CompletionWatchWorld implements World {
       {
         ...TOOL_STATUS,
         handler: async () => this.toolStatus(),
+      },
+      {
+        ...TOOL_WATCH_FILE,
+        handler: async (args) => this.toolWatchFile(args),
       },
       {
         ...TOOL_PROCESS,
@@ -952,6 +1067,7 @@ export class CompletionWatchWorld implements World {
 
   private webUiSettings(): CompletionWatchSettings {
     return {
+      scope: this.scope,
       stableMs: this.stableMs,
       scanIntervalMs: this.scanIntervalMs,
       batchWindowMs: this.batchWindowMs,
@@ -961,15 +1077,25 @@ export class CompletionWatchWorld implements World {
   }
 
   private webUiStatus(): CompletionWatchStatus {
+    const watching: CompletionWatchWatching[] = [...this.processes.values()].map((record) => ({
+      pid: record.pid,
+      label: record.label || record.targetName || `PID ${record.pid}`,
+      since: isoNow(this.timezone, new Date(record.startedAt)),
+    }));
+    for (const record of this.autoProcesses.values()) {
+      if (!record.tracked && !record.pending) continue;
+      watching.push({
+        pid: record.pid,
+        label: `${record.name || `PID ${record.pid}`}（自动发现）`,
+        since: isoNow(this.timezone, new Date(record.firstSeenAt)),
+      });
+    }
     return {
       dirs: [...this.dirs],
+      scope: this.scope,
       trackedFiles: this.entries.size,
       recentEvents: this.recentViews(),
-      watching: [...this.processes.values()].map((record) => ({
-        pid: record.pid,
-        label: record.label || record.targetName || `PID ${record.pid}`,
-        since: isoNow(this.timezone, new Date(record.startedAt)),
-      })),
+      watching,
       lastEventAt: this.recent.length ? isoNow(this.timezone, new Date(this.recent[0].at)) : null,
       started: this.started,
     };
@@ -1052,16 +1178,53 @@ export class CompletionWatchWorld implements World {
       .filter((entry) => !entry.reported && (entry.temp || !entry.baseline))
       .sort((a, b) => b.firstSeen - a.firstSeen)
       .slice(0, 100);
-    if (!active.length) {
-      return this.dirs.length
-        ? `当前没有正在下载的文件。监视目录：${this.dirs.join('、')}`
-        : '当前没有监视目录，也没有正在下载的文件。';
-    }
-    const lines = active.map((entry, index) => {
-      const temp = entry.temp ? '，临时文件' : '';
-      return `${index + 1}. ${entry.path}（${formatSize(entry.size)}，已持续 ${formatDuration(now - entry.firstSeen)}${temp}）`;
+    const watchedLines = [...this.watchedFiles.values()].map((watched) => {
+      const entry = [...this.entries.values()].find((item) => normalizePath(item.path) === normalizePath(watched.path));
+      let state: string;
+      if (!entry) state = '尚未出现';
+      else if (entry.reported) state = '已上报完成';
+      else if (entry.temp) state = `临时文件，大小 ${formatSize(entry.size)}，已持续 ${formatDuration(now - entry.firstSeen)}`;
+      else state = `已出现（${formatSize(entry.size)}），等待稳定判定`;
+      const label = watched.label ? `（${watched.label}）` : '';
+      return `- ${watched.path}${label}：${state}`;
     });
-    return [`当前有 ${active.length} 个正在下载/待判定的文件：`, ...lines].join('\n');
+    const sections: string[] = [];
+    if (!active.length) {
+      sections.push(this.dirs.length
+        ? `当前没有正在下载的文件。监视目录：${this.dirs.join('、')}`
+        : '当前没有监视目录，也没有正在下载的文件。');
+    } else {
+      const lines = active.map((entry, index) => {
+        const temp = entry.temp ? '，临时文件' : '';
+        return `${index + 1}. ${entry.path}（${formatSize(entry.size)}，已持续 ${formatDuration(now - entry.firstSeen)}${temp}）`;
+      });
+      sections.push([`当前有 ${active.length} 个正在下载/待判定的文件：`, ...lines].join('\n'));
+    }
+    if (watchedLines.length) {
+      sections.push(['watch_file 登记的文件：', ...watchedLines].join('\n'));
+    }
+    return sections.join('\n\n');
+  }
+
+  private async toolWatchFile(args: Record<string, unknown>): Promise<string> {
+    if (typeof args.path !== 'string' || !args.path.trim()) return '路径非法：需要提供要等待的文件路径。';
+    const full = resolve(expandHomePath(args.path));
+    if (full.length > 4_096) return '路径非法：路径过长。';
+    try {
+      const info = await stat(full);
+      if (info.isDirectory()) return `路径非法：${full} 是目录，不是文件。`;
+    } catch { /* 文件还没出现也没关系 */ }
+    const key = normalizePath(full);
+    const existing = this.watchedFiles.get(key);
+    if (existing) {
+      return `该路径已经登记：${existing.path}${existing.label ? `（${existing.label}）` : ''}，不重复记录。`;
+    }
+    if (!this.started || this.stopping) return '下载守望正在停止/未启动，未登记这个文件。';
+    const label = typeof args.label === 'string' && args.label.trim()
+      ? args.label.trim().slice(0, 120)
+      : undefined;
+    this.watchedFiles.set(key, { path: full, label, registeredAt: Date.now() });
+    return `已登记等待文件：${full}${label ? `（${label}）` : ''}。文件出现并稳定后推送 download.completed，长时间无变化推送 download.stalled。`;
   }
 
   private async toolWatchProcess(args: Record<string, unknown>): Promise<string> {
@@ -1075,6 +1238,7 @@ export class CompletionWatchWorld implements World {
       ? args.matchName.trim().slice(0, 120)
       : undefined;
 
+    this.autoProcesses.delete(pid);
     const existing = this.processes.get(pid);
     if (existing) {
       return `PID ${pid} 已经在监视中（${existing.label || existing.targetName || `PID ${pid}`}），退出时会通知。`;
@@ -1140,6 +1304,7 @@ export class CompletionWatchWorld implements World {
     this.scanTimerMs = interval;
     this.scanTimer = setInterval(() => {
       this.syncScanTimer();
+      void this.tickAutoProcesses();
       this.requestScan();
     }, interval);
     this.scanTimer.unref?.();
@@ -1185,6 +1350,7 @@ export class CompletionWatchWorld implements World {
     for (const root of roots) {
       await this.walk(root, 0, files);
     }
+    await this.collectWatchedFiles(files);
     this.applyScan(files, roots, now, baseline);
   }
 
@@ -1221,20 +1387,84 @@ export class CompletionWatchWorld implements World {
     }
   }
 
+  /** 默认目录（Downloads、Desktop 等）里的文件算用户自己的下载；非默认目录都是助手 add 进来的。 */
+  private isDefaultDir(dir: string): boolean {
+    const key = normalizePath(dir);
+    return this.defaultDirs.some((item) => normalizePath(item) === key);
+  }
+
+  /** 是否是 watch_file 登记的路径，或它的伴生临时文件。 */
+  private isWatchedFileRelated(file: string): boolean {
+    if (!this.watchedFiles.size) return false;
+    const key = normalizePath(file);
+    const dirKey = normalizePath(dirname(file));
+    const base = basename(file);
+    for (const watched of this.watchedFiles.values()) {
+      if (normalizePath(watched.path) === key) return true;
+      if (normalizePath(dirname(watched.path)) === dirKey && isCompanionTemp(basename(watched.path), base)) return true;
+    }
+    return false;
+  }
+
+  /** 当前 scope 下这个路径是否应上报完成/卡住（own 排除默认目录，watch_file 登记优先）。 */
+  private isReportablePath(file: string): boolean {
+    if (this.scope === 'all') return true;
+    if (this.isWatchedFileRelated(file)) return true;
+    return this.dirs.some((dir) => !this.isDefaultDir(dir) && within(dir, file));
+  }
+
+  private displayName(file: string): string {
+    const watched = this.watchedFiles.get(normalizePath(file));
+    return watched?.label || basename(file);
+  }
+
+  /** 把 watch_file 登记的路径（以及同目录伴生临时文件）补进本拍扫描结果。 */
+  private async collectWatchedFiles(out: FileInfo[]): Promise<void> {
+    if (!this.watchedFiles.size) return;
+    const seen = new Set(out.map((item) => normalizePath(item.path)));
+    const addCandidate = async (candidate: string): Promise<void> => {
+      const key = normalizePath(candidate);
+      if (seen.has(key)) return;
+      try {
+        const info = await lstat(candidate);
+        if (!info.isFile()) return;
+        seen.add(key);
+        out.push({ path: candidate, size: info.size, mtimeMs: info.mtimeMs });
+      } catch { /* 文件还没出现 */ }
+    };
+    for (const watched of this.watchedFiles.values()) {
+      const dir = dirname(watched.path);
+      const base = basename(watched.path);
+      await addCandidate(watched.path);
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        if (!isCompanionTemp(base, entry.name)) continue;
+        await addCandidate(join(dir, entry.name));
+      }
+    }
+  }
+
   private applyScan(files: FileInfo[], roots: readonly string[], now: number, baseline: boolean): void {
     const inRoots = (file: string) => roots.some((root) => within(root, file));
+    const tracked = (file: string) => inRoots(file) || this.isWatchedFileRelated(file);
 
     // 保留不在本次扫描范围内的条目（添加目录时只扫新目录），并丢掉已经从配置里移除的目录。
     const next = new Map<string, TrackedFile>();
     for (const [path, entry] of this.entries) {
-      if (!this.dirs.some((dir) => within(dir, path))) continue;
-      if (!inRoots(path)) next.set(path, entry);
+      if (!this.dirs.some((dir) => within(dir, path)) && !this.isWatchedFileRelated(path)) continue;
+      if (!tracked(path)) next.set(path, entry);
     }
 
     const seen = new Set<string>();
     const changed = new Set<string>();
     for (const info of files) {
-      if (!inRoots(info.path)) continue;
+      if (!tracked(info.path)) continue;
       seen.add(info.path);
       const previous = this.entries.get(info.path);
       if (!previous) {
@@ -1266,7 +1496,7 @@ export class CompletionWatchWorld implements World {
 
     // 消失的临时文件：记下它对应的正式文件，改名后即使正式文件已经存在也能判完成。
     for (const [path, entry] of this.entries) {
-      if (!inRoots(path) || seen.has(path)) continue;
+      if (!tracked(path) || seen.has(path)) continue;
       if (entry.temp) {
         const base = stripTempSuffix(entry.path);
         if (base) this.vanishedTemps.set(normalizePath(base), now);
@@ -1288,6 +1518,7 @@ export class CompletionWatchWorld implements World {
     }
 
     for (const entry of next.values()) {
+      if (!this.isReportablePath(entry.path)) continue;
       if (entry.temp) {
         if (!entry.baseline && now - entry.lastChange >= this.stallMs) {
           const key = `${normalizePath(entry.path)}|${entry.size}|${Math.round(entry.mtimeMs)}`;
@@ -1295,7 +1526,7 @@ export class CompletionWatchWorld implements World {
             stalled.push({
               key,
               path: entry.path,
-              name: basename(entry.path),
+              name: this.displayName(entry.path),
               size: entry.size,
               stuckMs: now - entry.lastChange,
             });
@@ -1329,7 +1560,7 @@ export class CompletionWatchWorld implements World {
   private toCompletion(entry: TrackedFile, startedAt: number, finishedAt: number): Completion {
     return {
       path: entry.path,
-      name: basename(entry.path),
+      name: this.displayName(entry.path),
       size: entry.size,
       mtimeMs: entry.mtimeMs,
       startedAt,
@@ -1634,6 +1865,163 @@ export class CompletionWatchWorld implements World {
 
   // ---- 进程监视 -----------------------------------------------------------
 
+  /** Windows 上列系统进程（PID、名字、启动时间）；其他平台返回空表。 */
+  private async defaultListProcesses(): Promise<SystemProcess[]> {
+    if (!WIN) return [];
+    const outFile = this.helperOutputPath('procs');
+    const script = [
+      "$ErrorActionPreference='SilentlyContinue'",
+      "$lines = foreach ($p in Get-Process) {",
+      "  $id = 0; try { $id = [int]$p.Id } catch { continue }",
+      "  $name = ''; try { $name = [string]$p.ProcessName } catch { }",
+      "  $started = $null; try { $started = $p.StartTime.ToUniversalTime().ToString('o') } catch { }",
+      "  if ($id -gt 0 -and $started) { '{0}|{1}|{2}' -f $id, $name, $started }",
+      "}",
+      "$utf8 = New-Object System.Text.UTF8Encoding($false)",
+      `[System.IO.File]::WriteAllText(${psQuote(outFile)}, ($lines -join [Environment]::NewLine), $utf8)`,
+    ].join('\n');
+    return new Promise<SystemProcess[]>((resolveList) => {
+      let helperPid: number | undefined;
+      const child = this.spawnPowerShellFile(script, outFile, (text) => {
+        const list: SystemProcess[] = [];
+        for (const line of text.split(/\r?\n/)) {
+          const parts = line.split('|');
+          if (parts.length < 3) continue;
+          const pid = Number(parts[0]);
+          const startedAt = Date.parse(parts.slice(2).join('|'));
+          if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(startedAt)) continue;
+          list.push({ pid, name: parts[1].trim() || undefined, startedAt });
+        }
+        const own = new Set<number>([process.pid]);
+        if (typeof helperPid === 'number') own.add(helperPid);
+        for (const helper of this.helpers) if (typeof helper.pid === 'number') own.add(helper.pid);
+        for (const pid of this.helperPids) own.add(pid);
+        resolveList(list.filter((item) => !own.has(item.pid)));
+      });
+      helperPid = typeof child?.pid === 'number' ? child.pid : undefined;
+      if (!child) resolveList([]);
+    });
+  }
+
+  /**
+   * all 模式下自动发现机器上新出现的进程：
+   * 启动时间晚于 World 启动时间、未被 watch_process 登记、连续存在超过 3 秒才正式追踪；
+   * 追踪中的进程从进程表消失后推 process.exited（text 标明自动发现）。
+   */
+  private async tickAutoProcesses(): Promise<void> {
+    if (!this.started || this.stopping || this.autoTicking) return;
+    if (this.scope !== 'all') {
+      if (this.autoProcesses.size) this.autoProcesses.clear();
+      return;
+    }
+    this.autoTicking = true;
+    try {
+      let listed: SystemProcess[];
+      try {
+        listed = this.listProcessesOverride
+          ? await this.listProcessesOverride()
+          : await this.defaultListProcesses();
+      } catch (error) {
+        if (!this.autoWarned) {
+          this.autoWarned = true;
+          this.warn('列出系统进程失败，无法自动发现新进程', error);
+        }
+        return;
+      }
+      if (!this.started || this.stopping || this.scope !== 'all') return;
+      const now = Date.now();
+      const byPid = new Map<number, SystemProcess>();
+      for (const proc of listed) {
+        if (!proc || !Number.isInteger(proc.pid) || proc.pid <= 0) continue;
+        byPid.set(proc.pid, proc);
+      }
+      const registered = new Set<number>();
+      for (const record of this.processes.values()) {
+        registered.add(record.pid);
+        registered.add(record.targetPid);
+      }
+      for (const record of [...this.autoProcesses.values()]) {
+        if (record.sending) continue;
+        if (record.pending) {
+          if (now >= record.nextRetryAt) await this.finishAutoProcess(record);
+          continue;
+        }
+        const seen = byPid.get(record.pid);
+        if (seen) {
+          record.lastSeenAt = now;
+          if (seen.name) record.name = seen.name;
+          if (!record.tracked && now - record.firstSeenAt >= AUTO_PROCESS_MIN_AGE_MS) record.tracked = true;
+          continue;
+        }
+        if (record.tracked) {
+          await this.finishAutoProcess(record);
+          continue;
+        }
+        record.done = true;
+        this.autoProcesses.delete(record.pid);
+      }
+      for (const proc of byPid.values()) {
+        if (this.autoProcesses.has(proc.pid)) continue;
+        if (proc.pid === process.pid) continue;
+        if (registered.has(proc.pid)) continue;
+        if (this.helperPids.has(proc.pid)) continue;
+        if (typeof proc.startedAt !== 'number' || !Number.isFinite(proc.startedAt) || proc.startedAt <= this.worldStartedAt) continue;
+        this.autoProcesses.set(proc.pid, {
+          pid: proc.pid,
+          name: proc.name,
+          processStartedAt: proc.startedAt,
+          firstSeenAt: now,
+          lastSeenAt: now,
+          tracked: false,
+          done: false,
+          sending: false,
+          nextRetryAt: 0,
+        });
+      }
+    } finally {
+      this.autoTicking = false;
+    }
+  }
+
+  private buildAutoProcessPayload(record: AutoProcessRecord): ProcessPayload {
+    const now = Date.now();
+    const name = record.name;
+    const headName = name || `PID ${record.pid}`;
+    const text = `进程退出（自动发现）：进程 ${headName}（PID ${record.pid}）已退出（未登记），退出码未知（系统未返回），从发现到退出共 ${formatDuration(now - record.firstSeenAt)}。`;
+    return {
+      text,
+      alreadyExited: false,
+      meta: {
+        pid: record.pid,
+        targetPid: record.pid,
+        exitCode: null,
+        alreadyExited: false,
+        elapsedMs: now - record.firstSeenAt,
+        ...(name ? { name } : {}),
+        autoDiscovered: true,
+      },
+    };
+  }
+
+  private async finishAutoProcess(record: AutoProcessRecord): Promise<void> {
+    if (record.done || record.sending || this.stopping) return;
+    record.sending = true;
+    try {
+      const payload = record.pending ?? this.buildAutoProcessPayload(record);
+      const delivered = await this.pushEvent('process.exited', payload.text, payload.meta, 'process');
+      if (!delivered) {
+        record.pending = payload;
+        record.nextRetryAt = Date.now() + Math.max(this.processPollMs, 2_000);
+        return;
+      }
+      record.pending = undefined;
+      record.done = true;
+      if (this.autoProcesses.get(record.pid) === record) this.autoProcesses.delete(record.pid);
+    } finally {
+      record.sending = false;
+    }
+  }
+
   private async tickProcesses(): Promise<void> {
     if (!this.started || this.stopping || this.ticking) return;
     this.ticking = true;
@@ -1703,12 +2091,15 @@ export class CompletionWatchWorld implements World {
       return null;
     }
     this.helpers.add(child);
+    if (typeof child.pid === 'number') this.helperPids.add(child.pid);
     child.on('error', (error) => {
       this.warn('PowerShell 助手出错', error);
       this.helpers.delete(child);
+      if (typeof child.pid === 'number') this.helperPids.delete(child.pid);
     });
     child.on('close', () => {
       this.helpers.delete(child);
+      if (typeof child.pid === 'number') this.helperPids.delete(child.pid);
       void (async () => {
         let text = '';
         try { text = await readFile(outFile, 'utf8'); } catch { /* 没有输出 */ }
