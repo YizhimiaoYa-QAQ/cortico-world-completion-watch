@@ -2,6 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/cortico-world-completion-watch)](https://www.npmjs.com/package/cortico-world-completion-watch)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![GitHub](https://img.shields.io/badge/GitHub-YizhimiaoYa--QAQ%2Fcortico--world--completion--watch-181717?logo=github)](https://github.com/YizhimiaoYa-QAQ/cortico-world-completion-watch)
 
 一个 [Coopanion](https://github.com/Pal-AI-Lab/Coopanion) World 扩展。
 
@@ -15,7 +16,7 @@ Completion Watch 在「被等的那件事结束」的瞬间推送一条 `trigger
 
 所有事件均为 `flush` 触发，不排队、不等待下一拍。
 
-如果这个扩展帮到了你，欢迎点个 Star ₍ᐢ.ˬ.ᐢ₎♡
+> 如果这个扩展帮到了你，欢迎去 [GitHub 仓库](https://github.com/YizhimiaoYa-QAQ/cortico-world-completion-watch) 点个 Star ⭐，有问题、有想法也欢迎在那里提 Issue ₍ᐢ.ˬ.ᐢ₎♡
 
 ---
 

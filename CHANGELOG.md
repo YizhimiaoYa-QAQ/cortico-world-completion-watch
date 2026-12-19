@@ -1,5 +1,9 @@
 ﻿# Changelog
 
+## 0.3.1 — 2026-12-20
+
+- README 顶部加 GitHub 仓库徽章；Star 邀请补上仓库链接（npm 页面同步显示）。
+
 ## 0.3.0 — 2026-12-18
 
 - 默认监视目录改为仅 `Downloads` 与 `Desktop`（移除原先在 Windows 上写死的本机路径，以及非 Windows 上的 `/tmp`）；`download_watch_dirs` 的工具描述同步更新。
